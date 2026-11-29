@@ -16,6 +16,7 @@ import { buildClients } from "./providers.ts";
 import { stopSwitchFrom } from "./stop-switch.ts";
 import { claimStoreFrom } from "./claims.ts";
 import { activitySinkFrom } from "./activity.ts";
+import { memoryStoreFrom } from "./memory.ts";
 import { linearDocumentCapability, wantsDocument } from "./document-linear.ts";
 
 // The claim store and the live activity sink share one run id, so the Team map only trusts rows from the run that
@@ -64,6 +65,8 @@ async function main() {
     ...(halt ? { halt } : {}),
     // In a dry run nothing is really claimed, so the shared claim store isn't touched either.
     ...(cfg.dryRun ? {} : claimsAndActivity()),
+    // Shared memory between tasks (src/memory.ts): read and written only on live runs, never in a dry run.
+    ...((): Pick<Deps, "memory"> => { const m = cfg.dryRun ? undefined : memoryStoreFrom(process.env, fetch, (l) => console.log(l)); return m ? { memory: m } : {}; })(),
     log: (l) => console.log(l),
     toolEnv: (issue) => ({
       githubToken: cfg.keys.github,
