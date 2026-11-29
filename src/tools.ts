@@ -492,7 +492,7 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
     const r = await env.document.create(input);
     if (!await env.document.verify(r)) throw new Error("Private document bytes not independently confirmed by storage readback");
     env.documentReceipt = r;
-    return JSON.stringify({artifactId:r.artifactId,filename:r.filename,mime:r.mime,bytes:r.bytes,sha256:r.sha256});
+    return JSON.stringify({artifactId:r.artifactId,filename:r.filename,mime:r.mime,bytes:r.bytes,sha256:r.sha256,...(r.url?{url:r.url}:{})});
   },
   async "linear.comment"(input, env) {
     const body = str(input, "body");

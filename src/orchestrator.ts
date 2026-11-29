@@ -500,10 +500,13 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const codeRule = tools.includes("github.pr_checks")
     ? "\n- If you open or update a pull request, call github.pr_checks before finishing. Report done only when it says ALL PASSED, and put the PR link and that result in your final report. If it says no checks (or no real checks) have run yet, or STILL RUNNING, call it again: that is not a result. If checks fail, read the failing lines, fix them with github.update_pull_request, and check again. If you run out of replies first, report blocked with what still fails."
     : "";
+  const docRule = tools.includes("document.create")
+    ? "\n- This task asks for a Word document. Write it with document.create (it is attached to this task for the owner), then finish with a short summary of what it contains. The task only counts as done once the document is created and confirmed."
+    : "";
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
+      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
     },
     { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
   ];
@@ -607,7 +610,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       const verifiedDoc = env.document && receipt && await env.document.verify(receipt).catch(() => false) && !await haltReason(d.halt) ? receipt : null;
       const missingDoc = claimedDone && !!env.document && !verifiedDoc;
       const status = !claimedDone || missingDoc ? "blocked" : "done";
-      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}` : ""}`;
+      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}`;
       const prs = env.openedPullRequests ?? [];
       if (status === "done" && opts.holdForMerge && prs.length) {
         // A goal step with a pull request stays In Progress until the owner merges it, so the next step builds on it.

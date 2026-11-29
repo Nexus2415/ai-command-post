@@ -2,6 +2,7 @@
 import { PROJECT_ID } from "../api/_lib/console-state.js";
 import { STATUS_TITLE } from "../api/_lib/engine-status.js";
 import { LEDGER_TITLE, ledgerFromContent } from "./budget.ts";
+import { isLinearUpload, type LinearAttachment, type LinearFilePorts } from "./document-linear.ts";
 
 type Fetch = typeof fetch;
 
@@ -101,7 +102,7 @@ function toIssue(n: any): Issue {
   };
 }
 
-export class LinearStore implements TaskStore {
+export class LinearStore implements TaskStore, LinearFilePorts {
   private teamCache = new Map<string, TeamInfo>();
   private docIds = new Map<string, string>();
   private readonly apiKey: string;
@@ -271,6 +272,53 @@ export class LinearStore implements TaskStore {
     // A claim, plan or result comment that Linear didn't confirm must not be treated as written: the engine would
     // otherwise run a task with no persisted claim, or report work it never recorded.
     confirmWrite(d?.commentCreate, `the comment on ${issueId}`);
+  }
+
+  // ---- Private file attachments (ARN-169 documents, src/document-linear.ts) ----
+
+  async attachments(issueId: string): Promise<LinearAttachment[]> {
+    const d = await this.gql(`query($id:String!){ issue(id:$id){ attachments(first:100){ nodes { id url title subtitle } } } }`, { id: issueId });
+    const nodes = d?.issue?.attachments?.nodes;
+    if (!Array.isArray(nodes)) throw new Error(`Linear did not return the attachments of ${issueId}`);
+    return nodes
+      .filter((n: any) => n && typeof n.id === "string" && typeof n.url === "string")
+      .map((n: any) => ({ id: n.id, url: n.url, title: typeof n.title === "string" ? n.title : "", subtitle: typeof n.subtitle === "string" ? n.subtitle : null }));
+  }
+
+  async uploadFile(filename: string, contentType: string, data: Buffer): Promise<string> {
+    const d = await this.gql(
+      `mutation($contentType:String!,$filename:String!,$size:Int!){ fileUpload(contentType:$contentType,filename:$filename,size:$size){ success uploadFile { uploadUrl assetUrl headers { key value } } } }`,
+      { contentType, filename, size: data.length },
+    );
+    confirmWrite(d?.fileUpload, `the upload of ${filename}`);
+    const u = d.fileUpload.uploadFile;
+    if (!u || typeof u.uploadUrl !== "string" || !/^https:\/\//.test(u.uploadUrl) || !isLinearUpload(u.assetUrl)) throw new Error("Linear did not return a usable upload address");
+    const headers: Record<string, string> = { "content-type": contentType, "cache-control": "public, max-age=31536000" };
+    for (const h of Array.isArray(u.headers) ? u.headers : []) if (typeof h?.key === "string" && typeof h?.value === "string") headers[h.key] = h.value;
+    // The signed upload address carries its own permission; the API key is not sent to it.
+    const res = await this.f(u.uploadUrl, { method: "PUT", headers, body: new Uint8Array(data), signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) throw new Error(`Linear file upload failed (${res.status})`);
+    return u.assetUrl;
+  }
+
+  async attachFile(issueId: string, url: string, title: string, subtitle: string): Promise<string> {
+    const d = await this.gql(`mutation($input:AttachmentCreateInput!){ attachmentCreate(input:$input){ success attachment { id url } } }`, {
+      input: { issueId, url, title, subtitle },
+    });
+    confirmWrite(d?.attachmentCreate, `the attachment on ${issueId}`);
+    const a = d.attachmentCreate.attachment;
+    if (!a || typeof a.id !== "string" || a.url !== url) throw new Error("Linear did not confirm the attachment");
+    return a.id;
+  }
+
+  async downloadFile(url: string, maxBytes: number): Promise<Buffer | null> {
+    if (!isLinearUpload(url)) return null; // the API key only ever goes to Linear's own upload host
+    const res = await this.f(url, { method: "GET", headers: { authorization: this.apiKey }, signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) return null;
+    const declared = Number(res.headers?.get?.("content-length") ?? NaN);
+    if (Number.isFinite(declared) && declared > maxBytes) return null;
+    const data = Buffer.from(await res.arrayBuffer());
+    return data.length > maxBytes ? null : data;
   }
 
   async setState(issueId: string, teamKey: string, type: StateType) {
