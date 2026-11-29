@@ -204,3 +204,18 @@ create table if not exists acp_activity (
 create index if not exists acp_activity_at_idx on acp_activity (at desc);
 alter table acp_activity enable row level security;
 revoke all on acp_activity from anon, authenticated;
+
+-- Shared engine memory (src/memory.ts): short lessons one engine task leaves for later tasks. Written only by the
+-- engine with the server key; read back by later tasks as untrusted data. Set retired = true to make a lesson unread.
+create table if not exists acp_memory (
+  id uuid primary key default gen_random_uuid(),
+  created_at timestamptz not null default now(),
+  agent text not null check (char_length(agent) between 1 and 60),
+  source text not null check (char_length(source) between 1 and 40),
+  outcome text not null check (outcome in ('done', 'blocked')),
+  text text not null check (char_length(text) between 1 and 300),
+  retired boolean not null default false
+);
+create index if not exists acp_memory_recent_idx on acp_memory (created_at desc) where not retired;
+alter table acp_memory enable row level security;
+revoke all on acp_memory from anon, authenticated;
