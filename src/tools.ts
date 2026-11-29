@@ -103,7 +103,7 @@ const PROTECTED: RegExp[] = [
   // The guardrails themselves: an agent PR may never rewrite the code that limits agents (tiers, harm rules, budget,
   // Stop everything, claims, provenance, review check, the approval gate and this file), the database schema, or the
   // owner-facing safety docs. Text an AI read can't talk it into loosening them; a person changes these by hand.
-  /^src\/(policy|tools|budget|config|stop-switch|claims|provenance|review-check|identity|orchestrator|memory|goals)\.ts$/i,
+  /^src\/(policy|tools|budget|config|stop-switch|claims|provenance|review-check|identity|orchestrator|memory|goals|roster)\.ts$/i,
   /^api\/_lib\/(workspace-rules|workspace-actions|workspace-memory|workspace-connectors|workspace-plugins|site-auth)\.js$/i,
   /^api\/workspace\.js$/i,
   /^db(\/|$)/i,
