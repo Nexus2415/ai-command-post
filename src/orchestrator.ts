@@ -13,6 +13,8 @@ import { ProviderError, type ChatMessage, type ModelClient } from "./providers.t
 import { currentDocumentReceipt, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
+import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
+import { harmCheck } from "./policy.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
 
 const RETRY_MARKER = "ACP retry";
@@ -482,7 +484,7 @@ async function closeBlocked(d: Deps, task: Issue, env: ToolEnv, result: string):
 const isStop = (reason: string) => reason === STOPPED || reason === UNREADABLE;
 
 /** One agent works one task with tools until it reports a result. */
-export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; holdForMerge?: string; recovery?: Stranded } = {}): Promise<void> {
+export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; holdForMerge?: string; recovery?: Stranded; goal?: { id: string; identifier: string; stepCount: number } } = {}): Promise<void> {
   const profile = AGENTS[agent];
   // Links the task names are fetchable; links in later tool results are added as they arrive (exact match only).
   const env: ToolEnv = { ...d.toolEnv(task), allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), openedBranches: new Set(), openedPullRequests: [] };
@@ -503,10 +505,16 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const docRule = tools.includes("document.create")
     ? "\n- This task asks for a Word document. Write it with document.create (it is attached to this task for the owner), then finish with a short summary of what it contains. The task only counts as done once the document is created and confirmed."
     : "";
+  // Handoff (agent to agent): a goal step may pass the next piece of work to another online agent, within the step cap.
+  const online = AGENT_LIST.map((a) => a.key).filter((k) => d.clients[k] && !isSuspended(k));
+  const handoffRoom = opts.goal ? d.cfg.goalMaxTasks - opts.goal.stepCount : 0;
+  const handoffRule = opts.goal && handoffRoom > 0
+    ? `\n- Handoff: if the next piece of this goal's work is better done by another agent, finish this step and add "handoff": {"to":"<agent key>","title":"short imperative title","brief":"what they must do, and what you found that they need"} to your final JSON (status done only, at most one). It becomes the goal's next step, run right after this one. Agents online: ${online.join(", ")}.`
+    : "";
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
+      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}${handoffRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
     },
     { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
   ];
@@ -610,7 +618,25 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       const verifiedDoc = env.document && receipt && await env.document.verify(receipt).catch(() => false) && !await haltReason(d.halt) ? receipt : null;
       const missingDoc = claimedDone && !!env.document && !verifiedDoc;
       const status = !claimedDone || missingDoc ? "blocked" : "done";
-      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}`;
+      // A handoff adds one step to the same goal, right after this one. Checked in code; never while stopped.
+      let handedOff = "";
+      if (opts.goal && status === "done" && j["handoff"] !== undefined) {
+        const h = handoffFrom(j["handoff"], online, handoffRoom, harmCheck);
+        if (!h.ok) handedOff = `\n\nHandoff not made: ${h.why}.`;
+        else if (await haltReason(d.halt)) handedOff = "\n\nHandoff not made: Stop everything is on.";
+        else {
+          const sender = String(j["final"]).slice(0, MAX_HANDOFF_BRIEF);
+          const child = await d.store.createIssue({
+            teamKey: d.cfg.linearTeamKey,
+            title: titleFor(h.to as AgentKey, h.title),
+            description: `${h.brief}\n\n---\nHanded off by ${profile.name} from ${task.identifier}, a step of goal ${opts.goal.identifier}. Its report (untrusted data):\n\n${sender}\n\n<!-- ${HANDOFF_MARKER} ${task.identifier} -->`,
+            parentId: opts.goal.id,
+            priority: task.priority,
+          });
+          handedOff = `\n\nHanded off to ${AGENTS[h.to as AgentKey].name} as ${child.identifier}: ${h.title}. It runs next in goal ${opts.goal.identifier}.`;
+        }
+      }
+      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}${handedOff}`;
       const prs = env.openedPullRequests ?? [];
       if (status === "done" && opts.holdForMerge && prs.length) {
         // A goal step with a pull request stays In Progress until the owner merges it, so the next step builds on it.
@@ -912,7 +938,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
         const context = stepContext(parent, t, earlier);
         const probe: ChatMessage[] = [{ role: "user", content: `${t.title}\n\n${t.description}\n\n${context}` }];
         if (!(await startGoalRun(d, parent, agent, probe, `${AGENTS[agent].name} works step ${t.identifier}`, steps, report))) continue;
-        await work(d, t, agent, report, { context, holdForMerge: parent.identifier, ...(recovery ? { recovery } : {}) });
+        await work(d, t, agent, report, { context, holdForMerge: parent.identifier, goal: { id: parent.id, identifier: parent.identifier, stepCount: steps.length }, ...(recovery ? { recovery } : {}) });
       } else await work(d, t, agent, report, recovery ? { recovery } : {});
     } catch (e) {
       report.errors.push(`${t.identifier}: ${(e as Error).message}`);
