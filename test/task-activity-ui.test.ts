@@ -86,3 +86,16 @@ test("ARN-175 preserves the exact focused descendant when moving an unchanged ta
  assert.match(read("work.js"), /const focused = node\.contains\(document\.activeElement\) \? document\.activeElement : null;\s*list\.insertBefore\(node,list\.children\[index\]\|\|null\);\s*if \(focused && document\.activeElement!==focused && focused\.isConnected\) focused\.focus\(\{preventScroll:true\}\)/);
  assert.match(read("tasks.js"),/overview = \{\.\.\.overview, activity:null\}/);
 });
+
+test("ARN-176 review labels distinguish recorded assignment, authenticated activity and stale or spoofed evidence",()=>{
+ const ctx:any={}; runInNewContext(read("work.js"),ctx);const W=ctx.ACPWork;
+ const now=Date.parse("2026-11-29T15:00:00Z"),at=new Date(now-1000).toISOString();
+ const it={id:"ARN-176",lane:"review",review:{state:"verified_reviewing",assigned:"codex",observed:"codex",evidence:"verified_receipt",at}};
+ assert.equal(W.reviewView(it,now).live,true);
+ assert.match(W.reviewView(it,now).text,/Review in progress.*Assigned: Codex/);
+ assert.equal(W.reviewView({...it,review:{...it.review,evidence:"unknown"}},now).live,false);
+ assert.equal(W.reviewView({...it,review:{...it.review,state:"queued"}},now).live,false);
+ assert.equal(W.reviewView({...it,review:{...it.review,observed:"gemini"}},now).live,false);
+ assert.equal(W.reviewView(it,now+90001).text,"Reviewer not verified");
+ assert.equal(W.reviewView({id:"ARN-176",lane:"review"},now).text,"Reviewer not verified");
+});

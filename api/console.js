@@ -3,6 +3,7 @@ import { lifecycleOf } from "./_lib/command-lifecycle.js";
 import { engineStatusRead } from "./_lib/engine-status.js";
 import { activityReport, readSnapshot } from "./_lib/worker-activity.js";
 import { hasSitePassword, isCrossSite } from "./_lib/site-auth.js";
+import { reviewBoard } from "./_lib/review-board.js";
 
 const LINEAR = "https://api.linear.app/graphql";
 const FIELDS = `id identifier title url priority updatedAt completedAt
@@ -120,7 +121,9 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
       // The board is the cross-check: a "working" run on a task Linear shows as finished or back in Todo is unknown.
       const linear = new Map(data.issues.nodes.map(n => [n.identifier, n.state?.type]));
       const activity = activityReport(snapshot, now().getTime(), linear);
-      return { status: 200, body: { ...overviewOf(nodes, now().toISOString(), data.issues.pageInfo.hasNextPage), ...engine, activity } };
+      const board=overviewOf(nodes,now().toISOString(),data.issues.pageInfo.hasNextPage);
+      const reviews=await reviewBoard(req,env,board.issues,f,()=>now().getTime()).catch(()=>new Map());
+      return { status: 200, body: { ...board, issues:board.issues.map(it=>reviews.has(it.id)?{...it,review:reviews.get(it.id)}:it), ...engine, activity } };
     }
     const data = await gql(env, f, THREAD, { identifier: body.identifier });
     if (!data.issue || !inScope(data.issue)) return error(404, "Issue not found in this operation.");

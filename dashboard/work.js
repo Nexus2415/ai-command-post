@@ -65,7 +65,19 @@
   const validIssueId = id => typeof id === "string" && /^ARN-[1-9]\d{0,8}$/.test(id);
   const validThread = (j,id) => j?.issue?.id === id && typeof j.issue.description === "string" && typeof j.hasPreviousPage === "boolean" && Array.isArray(j.comments) && j.comments.every(c => c && typeof c.id === "string" && typeof c.body === "string" && Number.isFinite(Date.parse(c.createdAt)));
   const validOverview = o => !!o && Array.isArray(o.issues) && typeof o.hasNextPage === "boolean" && Number.isFinite(Date.parse(o.fetchedAt)) && o.issues.every(it => it && validIssueId(it.id) && Object.hasOwn(RANK,it.lane)) && new Set(o.issues.map(it => it.id)).size === o.issues.length;
-  const api = { counts, tab, activeWork, ownerName, resultBy, label, safeUrl, greeting, TABS, taskLive, validIssueId, validThread, validOverview };
+  const REVIEW_LABEL={unassigned:"Reviewer not assigned",queued:"Review pending",verified_reviewing:"Review in progress",changes_requested:"Corrections required",rework:"Rework required",ready_for_owner_merge:"Ready for owner merge",owner_held:"Owner held / deferred",blocked_unknown:"Review status unverified"};
+  function reviewView(it,now=Date.now()){
+    const r=it?.review,at=Date.parse(r?.at);
+    const fallback={text:"Reviewer not verified",live:false};
+    if(!r||!Object.hasOwn(REVIEW_LABEL,r.state)||!Number.isFinite(at)||at>now||now-at>90000) return fallback;
+    const ids=["claude","chatgpt","codex","perplexity"];
+    const assigned=ids.includes(r.assigned)?ownerName(r.assigned):null,observed=ids.includes(r.observed)?ownerName(r.observed):null;
+    const live=r.state==="verified_reviewing"&&r.evidence==="verified_receipt"&&!!observed;
+    const who=assigned?" · Assigned: "+assigned:"";
+    const by=observed&&observed!==assigned?" · Observed: "+observed:"";
+    return {text:(r.state==="verified_reviewing"&&!live?"Review status unverified":REVIEW_LABEL[r.state])+who+by,live};
+  }
+  const api = { counts, tab, activeWork, ownerName, resultBy, label, safeUrl, greeting, TABS, taskLive, validIssueId, validThread, validOverview, reviewView };
   root.ACPWork = api;
   if (typeof document === "undefined") return;
 
@@ -127,7 +139,7 @@
     const ico = el("span", "ax-ico");
     const assignedActive = it.lane === "active" && ["claude", "chatgpt", "perplexity", "codex"].includes(it.owner);
     const live = taskLive(activity, it) && !document.hidden;
-    if (assignedActive || live) {
+    if (assignedActive || live || it.lane==="review" || it.review) {
       ico.append(workerAvatar(false));
       ico.title = "Assigned work in progress; live execution not verified";
     } else ico.append(icon(GLYPH[it.owner] || GLYPH.none));
@@ -137,6 +149,7 @@
     const by = resultBy(it);
     sub.append(el("span", null, (it.id ? it.id + " · " : "") + ownerName(it.owner) + (by ? " · " + by : "")), el("span", "ax-pill " + (it.lane || ""), label(it.lane)));
     if (assignedActive || live) sub.append(el("span", "ax-live-unknown", live ? "Recent worker heartbeat" : "Live activity unverified"));
+    if (it.lane==="review" || it.review) sub.append(el("span","ax-review-status",reviewView(it).text));
     main.append(sub);
     a.append(ico, main);
     a.append(icon(CHEV, "ax-chev"));
@@ -215,13 +228,15 @@
     }
   }
   function updateTaskMotion(li, activity, it) {
-    const live = !document.hidden && taskLive(activity, it);
+    const review=reviewView(it);
+    const live = !document.hidden && (taskLive(activity, it) || review.live);
     const sprite = li.querySelector(".ax-worker");
     if (sprite) sprite.classList.toggle("ax-typing", live);
     const status = li.querySelector(".ax-live-unknown");
-    if (status) status.textContent = live ? "Recent worker heartbeat" : "Live activity unverified";
+    if (status) status.textContent = taskLive(activity,it) && !document.hidden ? "Recent worker heartbeat" : "Live activity unverified";
+    const rs=li.querySelector(".ax-review-status"); if(rs) rs.textContent=review.text;
     const ico = li.querySelector(".ax-ico");
-    if (ico && sprite) ico.title = live ? "Recent authenticated worker heartbeat" : "Live execution not verified";
+    if (ico && sprite) ico.title = live ? (review.live?"Recent authenticated review activity":"Recent authenticated worker heartbeat") : "Live execution not verified";
   }
   // One read-only board refresh per minute, no additional model request or per-task polling.
   // Keep expanded rows and focus intact; expire cached motion locally between reads.
@@ -262,13 +277,13 @@
         report = o?.activity;
         items = new Map(tasksOf(o).map(it => [it.id, it]));
         onOverview?.(o);
-      } catch { report = null; onStale?.(); }
+      } catch { report = null; items=new Map([...items].map(([id,it])=>[id,{...it,review:null}])); onStale?.(); }
       finally { busy = false; sync(); }
     };
     setInterval(sync, 1000);
     setInterval(refresh, 60000);
     document.addEventListener("visibilitychange", () => {
-      report = null; sync();
+      report = null; items=new Map([...items].map(([id,it])=>[id,{...it,review:null}])); sync();
       if (!document.hidden) refresh();
     });
     sync();
