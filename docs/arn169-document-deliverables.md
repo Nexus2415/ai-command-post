@@ -10,3 +10,13 @@ Candidate `db/document-artifacts.sql` and `src/document-storage.ts` add actual d
 
 ## Owner access candidate
 The unregistered owner download handler derives the pseudonymous principal from the existing named-owner signed session (not a password header, browser parameter or model output), checks same origin, validates the exact project/thread/artifact receipt and bytes, and returns only verified DOCX with no-store/attachment headers. The separate read-only `ws_document_owner_get` candidate keeps the owner's document readable after the worker's grant expires, subject to private scope, stop and revocation; no caller EXECUTE grants. This is not a live route, and changing owner credential/retention or role policy needs separate review. Candidate only; no production deployment or new access rights.
+
+## Live path: documents attached to the Linear task (2026-11-29)
+The workspace-database storage above still needs SQL, a role grant and an owner-email setting, so nothing in the live engine used `document.create`, and it was offered only to ChatGPT, which the engine doesn't run. `src/document-linear.ts` closes that gap with storage the engine already has:
+
+- A task whose title asks for a Word document ("... as a Word document", "(DOCX)", "into a DOCX") or that carries a `DOCX` / `Word document` label gets `document.create`. Every other task is unchanged. Claude now has the tool too (offered only on such tasks).
+- The file is rendered by the same deterministic renderer, uploaded privately to Linear (reading it needs the workspace API key) and attached to that task, with its SHA-256 in the attachment subtitle.
+- Done needs proof: the engine reads the file back from Linear, checks it is still attached to this task, is a ZIP/DOCX and has the same SHA-256. A claimed done without that is recorded as blocked. The result comment links the file.
+- Stop everything is checked before upload and before each read-back. A retry with identical content reuses the existing attachment. The API key is only sent to `uploads.linear.app`; the signed upload URL gets no key.
+- Owner action: none. To try it, create a task such as `Write a one-page capability statement for Nexus Federal Solutions as a Word document` in Todo; the file appears in the task's attachments.
+- Not verified against live Linear yet (tests use a fake Linear): the first real run is the proof. PDF, spreadsheets and slides remain unsupported.

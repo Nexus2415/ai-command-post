@@ -16,6 +16,7 @@ import { buildClients } from "./providers.ts";
 import { stopSwitchFrom } from "./stop-switch.ts";
 import { claimStoreFrom } from "./claims.ts";
 import { activitySinkFrom } from "./activity.ts";
+import { linearDocumentCapability, wantsDocument } from "./document-linear.ts";
 
 // The claim store and the live activity sink share one run id, so the Team map only trusts rows from the run that
 // holds a task's claim (ARN-163). Either may be missing; activity without claims is never written.
@@ -73,6 +74,8 @@ async function main() {
       firecrawlKey: cfg.keys.firecrawl,
       vercelToken: cfg.keys.vercel,
       dryRun: cfg.dryRun,
+      // A task that asks for a Word document gets document.create; the file is attached to that Linear task (ARN-169).
+      ...(!cfg.dryRun && wantsDocument(issue) ? { document: linearDocumentCapability(issue, real, halt ?? undefined) } : {}),
       policy: { allowPullRequests: cfg.allowPullRequests, allowedRepos: cfg.githubRepos },
       comment: (body) => store.comment(issue.id, body),
       requestApproval: (reason, call) =>
