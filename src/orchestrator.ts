@@ -13,6 +13,7 @@ import { ProviderError, type ChatMessage, type ModelClient } from "./providers.t
 import { currentDocumentReceipt, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
+import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
@@ -67,6 +68,8 @@ export interface Deps {
   activity?: ActivitySink;
   /** Clock for crash recovery (src/recovery.ts); tests pass a fixed one. Defaults to Date.now. */
   now?: () => number;
+  /** Shared engine memory (src/memory.ts): lessons earlier tasks left. Unset = every task starts cold. */
+  memory?: MemoryStore;
 }
 
 export interface TickReport {
@@ -514,7 +517,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}${handoffRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
+      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}${d.memory ? REMEMBER_RULE : ""}${handoffRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
     },
     { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
   ];
@@ -561,6 +564,13 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   // Telemetry only from here: the claim is held. Every exit below writes exactly one terminal row.
   const mark = async (kind: ActivityKind, step?: number) => { if (d.activity) await d.activity.record(task, `acp:${agent}`, kind, step); };
   await mark("started");
+  // Lessons from earlier tasks join the brief only once this run holds the task. A failed read just means none.
+  let lessons: Lesson[] = [];
+  if (d.memory) {
+    lessons = await d.memory.recent();
+    const known = memoryContext(lessons);
+    if (known) messages[1]!.content += `\n\n---\n${known}`;
+  }
 
   let toolCallAttempted = false;
   for (let step = 1; step <= d.cfg.maxStepsPerTask; step++) {
@@ -618,6 +628,15 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       const verifiedDoc = env.document && receipt && await env.document.verify(receipt).catch(() => false) && !await haltReason(d.halt) ? receipt : null;
       const missingDoc = claimedDone && !!env.document && !verifiedDoc;
       const status = !claimedDone || missingDoc ? "blocked" : "done";
+      // Lessons for later tasks: filtered in code, never saved while Stop everything is on.
+      let remembered = "";
+      if (d.memory && j["remember"] !== undefined) {
+        const { keep } = lessonsFrom(j["remember"], lessons);
+        if (keep.length && !await haltReason(d.halt)) {
+          const saved = await d.memory.save(keep.map((text) => ({ agent: `acp:${agent}`, source: task.identifier, outcome: status, text })));
+          if (saved) remembered = `\n\nSaved to shared memory for later tasks:\n${keep.map((k) => `- ${k}`).join("\n")}`;
+        }
+      }
       // A handoff adds one step to the same goal, right after this one. Checked in code; never while stopped.
       let handedOff = "";
       if (opts.goal && status === "done" && j["handoff"] !== undefined) {
@@ -636,7 +655,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
           handedOff = `\n\nHanded off to ${AGENTS[h.to as AgentKey].name} as ${child.identifier}: ${h.title}. It runs next in goal ${opts.goal.identifier}.`;
         }
       }
-      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}${handedOff}`;
+      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}${remembered}${handedOff}`;
       const prs = env.openedPullRequests ?? [];
       if (status === "done" && opts.holdForMerge && prs.length) {
         // A goal step with a pull request stays In Progress until the owner merges it, so the next step builds on it.
