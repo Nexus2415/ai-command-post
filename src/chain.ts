@@ -3,6 +3,7 @@
 // away; when nothing moved, it stops and the schedule takes over again. The budget caps, the stop switch and the goal caps
 // still bound everything: a run that can't spend can't work, and a run that didn't work doesn't chain.
 import type { TickReport } from "./orchestrator.ts";
+import { haltReason, type StopCheck } from "./stop-switch.ts";
 
 /** Most back-to-back runs one chain may take before it waits for the schedule (each run is at most 25 minutes). */
 export const MAX_CHAIN = 12;
@@ -18,4 +19,14 @@ export function wantsAnotherRun(report: Pick<TickReport, "active" | "planned" | 
   if (!report.active) return false;
   if (chain >= MAX_CHAIN) return false;
   return report.planned.length > 0 || report.worked.length > 0;
+}
+
+/**
+ * The full decision the CLI makes: live runs only, the stop switch connected and reading "go" right now, and work moved.
+ * `halt` is the stop-switch CHECK (a function), not a flag: its presence means connected; calling it says stop or go.
+ */
+export async function shouldChain(o: { dryRun: boolean; halt: StopCheck | null | undefined; report: Pick<TickReport, "active" | "planned" | "worked">; chain: number }): Promise<boolean> {
+  if (o.dryRun || !o.halt) return false;
+  if (!wantsAnotherRun(o.report, o.chain)) return false;
+  return (await haltReason(o.halt)) === null;
 }

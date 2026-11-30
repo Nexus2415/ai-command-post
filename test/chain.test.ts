@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { chainFrom, MAX_CHAIN, wantsAnotherRun } from "../src/chain.ts";
+import { chainFrom, MAX_CHAIN, shouldChain, wantsAnotherRun } from "../src/chain.ts";
 
 const report = (p: Partial<{ active: boolean; planned: string[]; worked: string[] }> = {}) => ({ active: true, planned: [], worked: [], ...p });
 
@@ -25,6 +25,17 @@ test("the chain number from the workflow input is clamped", () => {
   assert.equal(chainFrom("-4"), 0);
   assert.equal(chainFrom("5"), 5);
   assert.equal(chainFrom("9999"), MAX_CHAIN);
+});
+
+test("chaining reads the stop switch instead of treating a connected switch as stopped (ARN-190 run)", async () => {
+  const go = async () => null, stop = async () => "stopped", broken = async () => { throw new Error("down"); };
+  const worked = report({ worked: ["ARN-190 blocked by Inspector"] });
+  assert.equal(await shouldChain({ dryRun: false, halt: go, report: worked, chain: 0 }), true, "switch connected and on go: chain");
+  assert.equal(await shouldChain({ dryRun: false, halt: stop, report: worked, chain: 0 }), false);
+  assert.equal(await shouldChain({ dryRun: false, halt: broken, report: worked, chain: 0 }), false, "unreadable switch fails closed");
+  assert.equal(await shouldChain({ dryRun: false, halt: null, report: worked, chain: 0 }), false, "no switch connected: never chain");
+  assert.equal(await shouldChain({ dryRun: true, halt: go, report: worked, chain: 0 }), false);
+  assert.equal(await shouldChain({ dryRun: false, halt: go, report: report(), chain: 0 }), false);
 });
 
 test("the workflow starts the next run only when the engine says so, with the minimum permission", () => {
