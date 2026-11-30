@@ -8,8 +8,7 @@ import { AGENTS } from "./agents.ts";
 import { Budget } from "./budget.ts";
 import { loadConfig } from "./config.ts";
 import { DryRunStore, LinearStore, type TaskStore } from "./linear.ts";
-import { tick, type Deps } from "./orchestrator.ts";
-import { agentFor } from "./agents.ts";
+import { tick, workerModelFor, type Deps } from "./orchestrator.ts";
 import { createTokenSource } from "./identity.ts";
 import { liveRefusal } from "./provenance.ts";
 import { buildClients } from "./providers.ts";
@@ -71,7 +70,8 @@ async function main() {
     toolEnv: (issue) => ({
       githubToken: cfg.keys.github,
       ...((): { githubAuth?: () => Promise<string | undefined> } => {
-        const agent = agentFor({ title: issue.title, labels: issue.labels, assignee: issue.assignee });
+        // Same rule as the engine's routing, so a "[Inspector] ..." task gets its model's GitHub App token.
+        const agent = workerModelFor(issue);
         return agent ? { githubAuth: () => tokens.tokenFor(agent) } : {};
       })(),
       firecrawlKey: cfg.keys.firecrawl,

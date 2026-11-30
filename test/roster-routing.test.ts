@@ -138,3 +138,20 @@ test("a squadron agent whose model is offline isn't listed, and its planned task
   assert.doesNotMatch(seen[0]![0]!.content, /Squadron agents/);
   assert.equal(store.kids(goal.id)[0]!.title, "[ChatGPT] Build");
 });
+
+test("a squadron task's GitHub token comes from its model, so it keeps its GitHub tools (ARN-185)", async () => {
+  const { workerModelFor } = await import("../src/orchestrator.ts");
+  assert.equal(workerModelFor({ title: "[Inspector] Check City PR #1", labels: [], assignee: null }), "claude");
+  assert.equal(workerModelFor({ title: "[Claude] Fix it", labels: [], assignee: null }), "claude");
+  assert.equal(workerModelFor({ title: "No owner here", labels: [], assignee: null }), null);
+  // The engine's real toolEnv uses the same rule; the Inspector is then offered GitHub reads.
+  const store = new MemoryStore();
+  store.add({ title: "[Inspector] Read the README" });
+  const seen: ChatMessage[][] = [];
+  const d = deps(store, { claude: scripted([done("Read it.")], seen) });
+  const base = d.toolEnv;
+  d.toolEnv = (issue) => ({ ...base(issue), ...(workerModelFor(issue) ? { githubAuth: async () => "t" } : {}) });
+  await tick(d);
+  assert.match(seen[0]![0]!.content, /- github\.read_file:/);
+  assert.doesNotMatch(seen[0]![0]!.content, /github\.open_pull_request/, "still only the Inspector's tools");
+});
