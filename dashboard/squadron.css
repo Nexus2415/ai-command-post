@@ -1,0 +1,48 @@
+/* ARN-186: the chain of command, live. One banner answers "are agents working right now?"; the chain under it lights
+   up only along a path with a fresh heartbeat. Squadron chips under each AI follow the same rule. */
+.base{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 16px;align-items:center;padding:14px 16px;min-width:0}
+.base-signal{width:46px;height:46px;border-radius:50%;display:grid;place-items:center;border:2px solid var(--muted);position:relative}
+.base-signal i{width:14px;height:14px;border-radius:50%;background:var(--muted)}
+.base-signal::after{content:"";position:absolute;inset:-6px;border-radius:50%;border:2px solid transparent}
+.base-text{min-width:0}
+.base-head{margin:0;font:800 clamp(15px,1.6vw,20px)/1.2 var(--display);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.base-detail{margin:4px 0 0;font:500 12px/1.45 var(--mono);overflow-wrap:anywhere}
+.base.live-working{border-color:var(--run);box-shadow:0 0 24px rgba(46,230,166,.22)}
+.base.live-working .base-head{color:var(--run);text-shadow:0 0 12px rgba(46,230,166,.6)}
+.base.live-working .base-signal{border-color:var(--run);box-shadow:0 0 18px rgba(46,230,166,.6)}
+.base.live-working .base-signal i{background:var(--run);animation:live-pulse 1.2s ease-in-out infinite}
+.base.live-working .base-signal::after{border-color:var(--run) transparent var(--run) transparent;animation:live-orbit 1.4s linear infinite}
+.base.live-idle .base-head{color:var(--fg)}
+.base.live-idle .base-signal{border-color:var(--idle)} .base.live-idle .base-signal i{background:var(--idle)}
+.base.live-unknown .base-signal{border-style:dashed} .base.live-unknown .base-signal i{background:transparent;border:1.5px dashed var(--muted)}
+.chain{grid-column:1/-1;list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.chain li{position:relative;min-width:0;padding:8px 10px;border:1px solid var(--dim);border-radius:6px;background:rgba(5,14,30,.6);display:grid;gap:2px}
+.chain li + li::before{content:"›";position:absolute;left:-8px;top:50%;transform:translate(-50%,-50%);color:var(--muted);font:700 14px var(--mono)}
+.chain .rank{font:500 10px/1.2 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.chain b{font:600 13px/1.3 var(--body);overflow-wrap:anywhere}
+.chain li.on{border-color:var(--run);background:rgba(46,230,166,.08)}
+.chain li.on b{color:var(--run)}
+.chain li.on + li.on::before{color:var(--run)}
+@media (max-width:640px){
+  .chain{grid-template-columns:minmax(0,1fr);gap:10px}
+  .chain li + li::before{content:"↓";left:16px;top:-10px;transform:translateY(-50%)}
+}
+
+.squad{margin-top:10px;border-top:1px solid var(--dim);padding-top:8px;min-width:0}
+.squad-head{margin:0 0 6px;display:flex;justify-content:space-between;gap:8px;font:500 10.5px/1.3 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.squad-head b{font-weight:700}
+.squad-head b.on{color:var(--run)}
+.squad-list{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:6px}
+.sqc{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:6px;align-items:center;min-height:44px;padding:5px 8px;border:1px solid var(--dim);border-radius:6px;background:rgba(5,14,30,.55);min-width:0}
+.sqc-dot{grid-row:span 2;width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.sqc-name{font:600 12.5px/1.2 var(--body);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sqc-state{font:500 10.5px/1.2 var(--mono);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sqc.live-working{border-color:var(--run);background:rgba(46,230,166,.1);box-shadow:0 0 12px rgba(46,230,166,.25)}
+.sqc.live-working .sqc-dot{background:var(--run);box-shadow:0 0 8px var(--run);animation:live-pulse 1.2s ease-in-out infinite}
+.sqc.live-working .sqc-state{color:var(--run)}
+.sqc.live-blocked .sqc-dot{background:var(--block)} .sqc.live-blocked .sqc-state{color:var(--block)}
+.sqc.live-completed .sqc-dot{background:var(--done)} .sqc.live-completed .sqc-state{color:var(--done)}
+.sqc.live-idle .sqc-dot{background:var(--idle)}
+.sqc.live-unknown{border-style:dashed} .sqc.live-unknown .sqc-dot{background:transparent;border:1px dashed var(--muted)}
+html[data-hidden] .base-signal i,html[data-hidden] .base-signal::after,html[data-hidden] .sqc-dot{animation-play-state:paused}
+@media (prefers-reduced-motion:reduce){.base-signal i,.base-signal::after,.sqc-dot{animation:none!important}}

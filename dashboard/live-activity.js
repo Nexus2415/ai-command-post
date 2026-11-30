@@ -27,26 +27,74 @@
     if (nowMs - readAt > ttl) return "Last check is too old; refresh to check again";
     return null;
   }
+  // One entry of the report (an AI or a squadron agent) as a view; the report itself was already checked.
+  function entryView(activity, a, nowMs, missing) {
+    if (!a || !STATES.includes(a.state)) return unknown(missing);
+    const issue = typeof a.issue === "string" && ID_RE.test(a.issue) ? a.issue : null;
+    const at = Date.parse(a.at);
+    if (a.state === "working") {
+      if (!issue || !isFinite(at) || nowMs - at > Number(activity.ttlMs)) return unknown("Last heartbeat is too old");
+      const step = Number.isInteger(a.step) && a.step > 0 ? " · step " + a.step : "";
+      return { state: "working", label: LABEL.working, detail: issue + step + " · last heartbeat " + ago(nowMs - at), issue, ago: ago(nowMs - at), step: a.step };
+    }
+    if (a.state === "idle") return { state: "idle", label: LABEL.idle, detail: "No engine run is working on its tasks" };
+    if (a.state === "unknown") return unknown(typeof a.reason === "string" ? a.reason.slice(0, 80) : "Activity can't be confirmed");
+    const when = isFinite(at) ? " · " + ago(nowMs - at) : "";
+    const label = a.state === "blocked" && a.stopped === true ? "Stopped" : LABEL[a.state];
+    return { state: a.state, label, detail: (issue || "Task") + when, issue, ago: isFinite(at) ? ago(nowMs - at) : "" };
+  }
   /** What one AI's avatar may show; null for cards with no worker behind them. */
   function liveView(activity, key, nowMs) {
     if (NO_LINE.includes(key)) return null;
     if (!ENGINE.includes(key)) return unknown("Not run by the engine; not checked here");
     const bad = usable(activity, nowMs);
     if (bad) return unknown(bad);
-    const a = activity.agents && activity.agents[key];
-    if (!a || !STATES.includes(a.state)) return unknown("No activity report for this AI");
-    const issue = typeof a.issue === "string" && ID_RE.test(a.issue) ? a.issue : null;
-    const at = Date.parse(a.at);
-    if (a.state === "working") {
-      if (!issue || !isFinite(at) || nowMs - at > Number(activity.ttlMs)) return unknown("Last heartbeat is too old");
-      const step = Number.isInteger(a.step) && a.step > 0 ? " · step " + a.step : "";
-      return { state: "working", label: LABEL.working, detail: issue + step + " · last heartbeat " + ago(nowMs - at), issue };
+    return entryView(activity, activity.agents && activity.agents[key], nowMs, "No activity report for this AI");
+  }
+  const NAME_RE = /^[A-Z][A-Za-z0-9 ]{1,30}$/, MID_RE = /^[a-z][a-z0-9-]{1,30}$/;
+  /** The squadron agents the server reported, each with its lead AI, in roster order. Malformed entries are left out. */
+  function squadron(activity) {
+    const list = activity && Array.isArray(activity.squadron) ? activity.squadron : [];
+    return list.filter(m => m && MID_RE.test(m.id) && NAME_RE.test(m.name) && ENGINE.includes(m.lead) && !NO_LINE.includes(m.lead))
+      .map(m => ({ id: m.id, name: m.name, lead: m.lead, section: typeof m.section === "string" ? m.section : "" }));
+  }
+  /** What one squadron agent may show, by the same rules as its lead AI. */
+  function memberView(activity, id, nowMs) {
+    const bad = usable(activity, nowMs);
+    if (bad) return unknown(bad);
+    return entryView(activity, activity.members && activity.members[id], nowMs, "No activity report for this agent");
+  }
+  const AI_NAME = { claude: "Claude", chatgpt: "ChatGPT", perplexity: "Perplexity", gemini: "Gemini" };
+  /**
+   * The one-look answer for the whole base: are agents working right now? state is working, idle or unknown.
+   * Each working item names its chain (lead AI, then squadron agent when the task names one). Never "working"
+   * without a fresh heartbeat; any AI that can't be checked makes the answer unknown rather than idle.
+   */
+  function baseView(activity, nowMs) {
+    const leads = ENGINE.filter(k => !NO_LINE.includes(k));
+    const bad = usable(activity, nowMs);
+    if (bad) return { state: "unknown", headline: "Can't confirm agent activity", detail: bad, working: [] };
+    const crew = squadron(activity);
+    const working = [], unsure = [], recent = [];
+    for (const k of leads) {
+      const v = liveView(activity, k, nowMs);
+      if (v.state === "working") {
+        const agents = crew.filter(m => m.lead === k).map(m => ({ m, v: memberView(activity, m.id, nowMs) })).filter(x => x.v.state === "working");
+        if (agents.length) agents.forEach(x => working.push({ lead: k, leadName: AI_NAME[k], agent: x.m.name, issue: x.v.issue, detail: x.v.detail }));
+        else working.push({ lead: k, leadName: AI_NAME[k], agent: null, issue: v.issue, detail: v.detail });
+      } else if (v.state === "unknown") unsure.push(AI_NAME[k]);
+      else if (v.state === "completed" || v.state === "blocked") {
+        const who = crew.filter(m => m.lead === k).map(m => ({ m, v: memberView(activity, m.id, nowMs) })).find(x => x.v.issue === v.issue && x.v.state === v.state);
+        recent.push({ text: AI_NAME[k] + (who ? " › " + who.m.name : "") + " · " + v.label.toLowerCase() + " " + (v.issue || "a task") + (v.ago ? " · " + v.ago : ""), at: Date.parse(activity.agents[k].at) || 0 });
+      }
     }
-    if (a.state === "idle") return { state: "idle", label: LABEL.idle, detail: "No engine run is working on its tasks" };
-    if (a.state === "unknown") return unknown(typeof a.reason === "string" ? a.reason.slice(0, 80) : "Activity can't be confirmed");
-    const when = isFinite(at) ? " · " + ago(nowMs - at) : "";
-    const label = a.state === "blocked" && a.stopped === true ? "Stopped" : LABEL[a.state];
-    return { state: a.state, label, detail: (issue || "Task") + when, issue };
+    if (working.length) {
+      const n = working.length;
+      return { state: "working", headline: n + (n === 1 ? " agent working now" : " agents working now"), detail: working.map(w => w.leadName + (w.agent ? " › " + w.agent : "") + " · " + w.detail).join("  |  "), working };
+    }
+    if (unsure.length) return { state: "unknown", headline: "Can't confirm every squadron", detail: unsure.join(", ") + ": status unknown", working: [] };
+    recent.sort((a, b) => b.at - a.at);
+    return { state: "idle", headline: "No agents working right now", detail: recent.length ? "Last: " + recent[0].text : "All squadrons standing by", working: [] };
   }
   /**
    * Whether one task is being worked right now by any AI, by the same rules: true only for a fresh "working"
@@ -59,5 +107,5 @@
       return !!v && v.state === "working" && Array.isArray(a.issues) && a.issues.includes(identifier);
     });
   }
-  root.ACPLive = { STATES, liveView, taskWorking };
+  root.ACPLive = { STATES, liveView, memberView, squadron, baseView, taskWorking };
 })(typeof window !== "undefined" ? window : globalThis);

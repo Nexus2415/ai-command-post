@@ -18,6 +18,23 @@
 // "idle" only means no engine run is working on this AI's tasks: work an AI does outside the engine isn't seen.
 import { workspaceConfigured } from "./workspace-store.js";
 
+// The squadron (src/roster.ts, ARN-181): the agents each AI leads. A task titled "[Inspector] ..." is worked by the
+// Inspector agent, inside its lead AI's engine run. Kept as a plain copy because the site can't load the engine's
+// TypeScript; test/worker-activity.test.ts fails if this list and src/roster.ts ever differ.
+export const SQUADRON = Object.freeze([
+  { id: "commander", name: "Commander", section: "leadership", lead: "claude" },
+  { id: "engineer", name: "Engineer", section: "systems", lead: "claude" },
+  { id: "inspector", name: "Inspector", section: "systems", lead: "claude" },
+  { id: "writer", name: "Writer", section: "production", lead: "claude" },
+  { id: "researcher", name: "Researcher", section: "material", lead: "claude" },
+  { id: "quartermaster", name: "Quartermaster", section: "material", lead: "claude" },
+].map(Object.freeze));
+/** The squadron agent a task title names ("[Inspector] ..."), same rule as rosterAgentFor in src/roster.ts; or null. */
+export function memberFor(title) {
+  const prefix = typeof title === "string" ? /^\s*\[([^\]]+)\]/.exec(title)?.[1]?.trim().toLowerCase() : undefined;
+  return prefix ? SQUADRON.find(m => m.name.toLowerCase() === prefix) ?? null : null;
+}
+
 export const ENGINE_AGENTS = Object.freeze(["claude", "chatgpt", "perplexity", "gemini"]);
 export const KINDS = Object.freeze(["started", "step", "done", "blocked", "stopped", "released"]);
 const TERMINAL = { done: "completed", blocked: "blocked", stopped: "blocked", released: "idle" };
@@ -55,6 +72,7 @@ export function validEvent(r) {
 }
 
 const unknownAll = (reason) => Object.fromEntries(ENGINE_AGENTS.map(a => [a, { state: "unknown", reason }]));
+const unknownMembers = (reason) => Object.fromEntries(SQUADRON.map(m => [m.id, { state: "unknown", reason }]));
 const NOT_STARTED = ["completed", "canceled", "duplicate", "unstarted", "backlog", "triage"];
 
 /** One attempt (a run on an issue) from its rows: working, completed, blocked, idle or unknown. */
@@ -79,14 +97,29 @@ function attemptState(rows, claimedAt, nowMs, linearState) {
   return { state: "working", at: beat.at, since: ordered[0].at, step: beat.step, identifier: beat.identifier };
 }
 
+/** One AI's (or one squadron agent's) state from its attempts: the freshest working one, else the latest result. */
+function summarize(list, nowMs) {
+  const working = list.filter(x => x.state === "working").sort((x, y) => y.at - x.at);
+  if (working.length) {
+    const w = working[0];
+    return { state: "working", issue: w.identifier, step: w.step, since: new Date(w.since).toISOString(), at: new Date(w.at).toISOString(), issues: working.map(x => x.identifier) };
+  }
+  const latest = [...list].sort((x, y) => y.at - x.at)[0];
+  if (!latest || nowMs - latest.at > RECENT_MS) return { state: "idle" };
+  return { state: latest.state, ...(latest.identifier ? { issue: latest.identifier } : {}), at: new Date(latest.at).toISOString(),
+    ...(latest.stopped ? { stopped: true } : {}), ...(latest.reason ? { reason: latest.reason } : {}) };
+}
+
 /**
  * The per-AI view of one snapshot. `ok` false or `complete` false makes every AI unknown. `changed` names issues
  * whose claim moved while the snapshot was read; `linear` optionally maps identifiers to Linear state types.
- * Returns { agents: { claude: {state, ...}, ... }, dropped } with a count of rows that weren't trusted.
+ * `titles` optionally maps identifiers to task titles, so work on "[Inspector] ..." tasks shows on that squadron agent.
+ * Returns { agents: { claude: {state, ...}, ... }, members: { inspector: {...}, ... }, dropped } with a count of rows
+ * that weren't trusted.
  */
-export function projectActivity({ ok, complete = true, rows, claims, changed, linear, nowMs }) {
-  if (!ok || !Array.isArray(rows) || !Array.isArray(claims)) return { agents: unknownAll("activity could not be read"), dropped: 0 };
-  if (!complete) return { agents: unknownAll("activity read was incomplete"), dropped: 0 };
+export function projectActivity({ ok, complete = true, rows, claims, changed, linear, titles: titlesOf, nowMs }) {
+  if (!ok || !Array.isArray(rows) || !Array.isArray(claims)) return { agents: unknownAll("activity could not be read"), members: unknownMembers("activity could not be read"), dropped: 0 };
+  if (!complete) return { agents: unknownAll("activity read was incomplete"), members: unknownMembers("activity read was incomplete"), dropped: 0 };
   const moved = changed instanceof Set ? changed : new Set();
   const lin = linear instanceof Map ? linear : new Map();
   const claimOf = new Map(), attempts = [];
@@ -119,20 +152,18 @@ export function projectActivity({ ok, complete = true, rows, claims, changed, li
     }
   }
   const agents = {};
-  for (const a of ENGINE_AGENTS) {
-    const list = attempts.filter(x => x.agent === a).map(x => x.state);
-    const working = list.filter(x => x.state === "working").sort((x, y) => y.at - x.at);
-    if (working.length) {
-      const w = working[0];
-      agents[a] = { state: "working", issue: w.identifier, step: w.step, since: new Date(w.since).toISOString(), at: new Date(w.at).toISOString(), issues: working.map(x => x.identifier) };
-      continue;
-    }
-    const latest = list.sort((x, y) => y.at - x.at)[0];
-    if (!latest || nowMs - latest.at > RECENT_MS) { agents[a] = { state: "idle" }; continue; }
-    agents[a] = { state: latest.state, ...(latest.identifier ? { issue: latest.identifier } : {}), at: new Date(latest.at).toISOString(),
-      ...(latest.stopped ? { stopped: true } : {}), ...(latest.reason ? { reason: latest.reason } : {}) };
+  for (const a of ENGINE_AGENTS) agents[a] = summarize(attempts.filter(x => x.agent === a).map(x => x.state), nowMs);
+  // Each squadron agent, from the attempts on tasks its name heads, inside its own lead AI's runs only. An attempt
+  // with no task (a claim that can't be read) can't be pinned to an agent, so it stays on the lead AI alone; and while
+  // the lead AI itself reads unknown, its agents never read idle.
+  const titles = titlesOf instanceof Map ? titlesOf : new Map();
+  const members = {};
+  for (const m of SQUADRON) {
+    const mine = attempts.filter(x => x.agent === m.lead && x.state.identifier && memberFor(titles.get(x.state.identifier))?.id === m.id).map(x => x.state);
+    const v = summarize(mine, nowMs);
+    members[m.id] = v.state === "idle" && agents[m.lead]?.state === "unknown" ? { state: "unknown", reason: "its squadron lead's activity can't be confirmed" } : v;
   }
-  return { agents, dropped };
+  return { agents, members, dropped };
 }
 
 const claimKey = c => [c?.run_id, c?.executor, c?.claimed_at].join("\u0000");
@@ -171,17 +202,18 @@ export async function readSnapshot(env, f = fetch, nowMs = Date.now()) {
 /**
  * What /api/console adds to the overview: status "reported" with per-AI states, "unconfigured" when the site has no
  * workspace database, "incomplete" when a page filled up, or "unavailable" when the read failed. All but
- * "reported" make every AI unknown. `linear` maps identifiers to Linear state types for the cross-check.
+ * "reported" make every AI unknown. `linear` maps identifiers to Linear state types for the cross-check; `titles`
+ * maps identifiers to titles for the squadron agents.
  */
-export function activityReport(snap, nowMs, linear) {
-  const meta = { readAt: new Date(nowMs).toISOString(), ttlMs: HEARTBEAT_TTL_MS };
-  if (!snap || snap.configured === false) return { status: "unconfigured", ...meta, agents: unknownAll("no activity source configured") };
-  const p = projectActivity({ ...snap, linear, nowMs });
+export function activityReport(snap, nowMs, linear, titles) {
+  const meta = { readAt: new Date(nowMs).toISOString(), ttlMs: HEARTBEAT_TTL_MS, squadron: SQUADRON };
+  if (!snap || snap.configured === false) return { status: "unconfigured", ...meta, agents: unknownAll("no activity source configured"), members: unknownMembers("no activity source configured") };
+  const p = projectActivity({ ...snap, linear, titles, nowMs });
   const status = !snap.ok ? "unavailable" : snap.complete === false ? "incomplete" : "reported";
-  return { status, ...meta, agents: p.agents, dropped: p.dropped };
+  return { status, ...meta, agents: p.agents, members: p.members, dropped: p.dropped };
 }
 
 /** Snapshot and report in one call (no Linear cross-check). */
-export async function readActivity(env, f = fetch, nowMs = Date.now(), linear) {
-  return activityReport(await readSnapshot(env, f, nowMs), nowMs, linear);
+export async function readActivity(env, f = fetch, nowMs = Date.now(), linear, titles) {
+  return activityReport(await readSnapshot(env, f, nowMs), nowMs, linear, titles);
 }

@@ -95,8 +95,16 @@
   // ---- live worker activity (ARN-163): the view lives in live-activity.js, shared with the task rows ----
   // Without it no live line is drawn at all, which can't overstate anything.
   const liveView = (activity, key, nowMs) => (root.ACPLive ? root.ACPLive.liveView(activity, key, nowMs) : null);
+  // ARN-186: while a run may be live, check every FAST_MS so "Working" appears and clears within seconds (engine runs
+  // last 20 to 60 seconds); otherwise once a minute. A run that started but hasn't sent its first heartbeat counts.
+  const FAST_MS = 10000, SLOW_MS = 60000;
+  function refreshEvery(activity) {
+    const agents = activity && activity.agents && typeof activity.agents === "object" ? Object.values(activity.agents) : [];
+    const live = agents.some(a => a && (a.state === "working" || (a.state === "unknown" && /run started|claimed/.test(String(a.reason || "")))));
+    return live ? FAST_MS : SLOW_MS;
+  }
 
-  const api = { AGENTS, PILL, liveView, agentStats, resultCredits, aisWithOpenTasks, totals, queue, activity, laneStatus, safeUrl, agentName, errorMessage, isIssueId: s => ID_RE.test(String(s)) };
+  const api = { AGENTS, PILL, liveView, refreshEvery, FAST_MS, SLOW_MS, agentStats, resultCredits, aisWithOpenTasks, totals, queue, activity, laneStatus, safeUrl, agentName, errorMessage, isIssueId: s => ID_RE.test(String(s)) };
   root.ACPCommandCore = api;
   if (typeof document === "undefined") return;
 
@@ -200,6 +208,7 @@
       title.append(line);
     }
     head.append(badge, title);
+    const crew = overview && root.ACPLive ? root.ACPLive.squadron(overview.activity).filter(m => m.lead === a.key) : [];
     const prog = el("div", "prog");
     const bar = el("div", "bar"); const fill = el("i"); fill.style.width = s.percent + "%"; bar.appendChild(fill);
     bar.setAttribute("role", "img"); bar.setAttribute("aria-label", s.percent + "% of assigned tasks done");
@@ -212,6 +221,7 @@
     [["Active", s.active], ["Queued", s.queued], ["Blocked", s.blocked], ["Done", s.done]].forEach(([k, v]) => stats.append(el("dt", null, k), el("dd", "mono", v)));
     body.append(bullets, stats);
     card.append(head, prog, body);
+    if (crew.length) card.appendChild(squadronRow(a, crew));
     if (a.group) {
       const r = resultCredits(overview, a.key);
       const p = el("p", "credits");
@@ -231,6 +241,49 @@
       card.appendChild(more);
     }
     return card;
+  }
+
+  // The squadron under an AI (ARN-186): one chip per agent; a chip lights up only on its own fresh heartbeat.
+  function squadronRow(a, crew) {
+    const box = el("section", "squad");
+    box.setAttribute("aria-label", a.name + " squadron");
+    const head = el("p", "squad-head");
+    const busy = crew.map(m => ({ m, v: root.ACPLive.memberView(overview.activity, m.id, Date.now()) }));
+    const n = busy.filter(x => x.v.state === "working").length;
+    head.append(el("span", null, a.name + " squadron"), el("b", n ? "on" : null, n ? n + " working" : crew.length + " agents"));
+    const ul = el("ul", "squad-list");
+    busy.forEach(({ m, v }) => {
+      const li = el("li", "sqc live-" + v.state);
+      li.title = m.name + ": " + v.label + (v.detail ? " · " + v.detail : "");
+      li.setAttribute("aria-label", li.title);
+      li.append(el("span", "sqc-dot"), el("span", "sqc-name", m.name), el("span", "sqc-state", v.state === "working" ? (v.issue || "Working") : v.label));
+      ul.appendChild(li);
+    });
+    box.append(head, ul);
+    return box;
+  }
+
+  // The chain of command, live (ARN-186): you, then Arnexyia, then the squadron leads and their agents. The banner
+  // says in one line whether any agent is working right now, by the same evidence rules as the avatars.
+  function renderBase() {
+    const host = $("base");
+    if (!host) return;
+    const b = overview && root.ACPLive ? root.ACPLive.baseView(overview.activity, Date.now()) : { state: "unknown", headline: overview ? "Can't confirm agent activity" : "Checking agents…", detail: overview ? "No activity report" : "", working: [] };
+    host.className = "hud base live-" + b.state;
+    host.replaceChildren();
+    const sig = el("div", "base-signal"); sig.setAttribute("aria-hidden", "true"); sig.appendChild(el("i"));
+    const text = el("div", "base-text");
+    const h = el("p", "base-head"); h.setAttribute("role", "status"); h.textContent = b.headline;
+    text.append(h, el("p", "base-detail muted", b.detail));
+    const chain = el("ol", "chain"); chain.setAttribute("aria-label", "Chain of command");
+    const rank = (r, name, on) => { const li = el("li", on ? "on" : null); li.append(el("span", "rank", r), el("b", null, name)); chain.appendChild(li); };
+    rank("Commander in chief", "You", b.state === "working");
+    rank("Base commander", "Arnexyia", b.state === "working");
+    const w = b.working[0];
+    const leads = AGENTS.filter(x => !x.group && !x.suspended && x.key !== "codex").map(x => x.name).join(" · ");
+    rank("Squadron lead", w ? [...new Set(b.working.map(x => x.leadName))].join(" · ") : leads, !!w);
+    rank("Agent", w ? b.working.map(x => (x.agent || "Direct") + " · " + x.issue).join(", ") : "Standing by", !!w);
+    host.append(sig, text, chain);
   }
 
   function renderTree() {
@@ -307,7 +360,7 @@
     });
   }
 
-  function render() { renderStatus(); renderTree(); renderQueue(); renderActivity(); renderPerf(); }
+  function render() { renderBase(); renderStatus(); renderTree(); renderQueue(); renderActivity(); renderPerf(); }
 
   async function load() {
     if ($("refresh").disabled) return;
@@ -328,9 +381,20 @@
     } finally {
       $("refresh").disabled = false;
       delete $("orb").dataset.reading;
-      $("orbActivity").textContent = "Execution activity unverified";
     }
+    const b = overview && root.ACPLive ? root.ACPLive.baseView(overview.activity, Date.now()) : null;
+    $("orbActivity").textContent = b ? b.headline : "Agent activity unconfirmed";
     render();
+    schedule();
+  }
+  // One timer at a time; its pace follows what the last check saw (refreshEvery).
+  let timer = 0;
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (document.hidden || document.querySelector(".ax-task-inline button[aria-expanded=true]")) return schedule();
+      load();
+    }, refreshEvery(overview && overview.activity));
   }
 
   function tick() {
@@ -352,7 +416,6 @@
     window.addEventListener("resize", () => requestAnimationFrame(drawLinks));
     tick(); setInterval(tick, 15000);
     render(); load();
-    setInterval(() => { if (!document.hidden && !document.querySelector(".ax-task-inline button[aria-expanded=true]")) load(); }, 60000);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start); else start();
 })(typeof window !== "undefined" ? window : globalThis);
