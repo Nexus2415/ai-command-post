@@ -37,6 +37,15 @@ const STEP_TOKENS = 2_500;
 const CODE_STEP_TOKENS = 8_000;
 
 /** Output-token limit for one worker reply: larger for agents that can write code, so an edit fits in one reply. */
+/**
+ * The model that works a task: a "[<squadron agent>] ..." title runs on that agent's model (src/roster.ts), otherwise the
+ * normal ownership rule. The engine's routing and the GitHub token it hands the task must both use this, or a squadron
+ * task loses its GitHub tools (ARN-185).
+ */
+export function workerModelFor(i: Pick<Issue, "title" | "labels" | "assignee">): AgentKey | null {
+  return rosterAgentFor(i.title)?.runsOn ?? agentFor({ title: i.title, labels: i.labels, assignee: i.assignee });
+}
+
 export function stepTokensFor(agent: AgentKey): number {
   return AGENTS[agent].tools.includes("github.open_pull_request") ? CODE_STEP_TOKENS : STEP_TOKENS;
 }
@@ -941,7 +950,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
     }
     // A "[<squadron agent>] ..." title routes to that agent's record and runs on its model (src/roster.ts).
     const member = rosterAgentFor(t.title) ?? undefined;
-    const agent = member ? member.runsOn : agentFor({ title: t.title, labels: t.labels, assignee: t.assignee });
+    const agent = workerModelFor(t);
     // No owner, or an owner that isn't connected: leave it. An offline preferred agent never silently becomes
     // another agent (e.g. Gemini); only an explicit title prefix, label or assignee routes a task.
     if (!agent || busy.has(agent) || !d.clients[agent]) continue;
