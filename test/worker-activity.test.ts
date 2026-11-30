@@ -456,10 +456,10 @@ import { ROSTER } from "../src/roster.ts";
 
 test("squadron: the site's copy matches the engine roster exactly (names, sections, lead model)", () => {
   assert.deepEqual(wa.SQUADRON.map((m: any) => ({ ...m })), ROSTER.map(a => ({ id: a.id, name: a.name, section: a.section, lead: a.runsOn })));
-  assert.equal(wa.memberFor("[Inspector] Check PR #1")?.id, "inspector");
-  assert.equal(wa.memberFor("  [writer] doc")?.id, "writer", "same rule as rosterAgentFor: exact name, any case");
-  assert.equal(wa.memberFor("[Claude] code"), null);
-  assert.equal(wa.memberFor(undefined), null);
+  assert.equal((wa.memberFor as any)("[Inspector] Check PR #1")?.id, "inspector");
+  assert.equal((wa.memberFor as any)("  [writer] doc")?.id, "writer", "same rule as rosterAgentFor: exact name, any case");
+  assert.equal((wa.memberFor as any)("[Claude] code"), null);
+  assert.equal((wa.memberFor as any)(undefined), null);
 });
 
 const titles = new Map([["ARN-12", "[Inspector] Check the page"], ["ARN-13", "[Claude] Plain task"]]);
