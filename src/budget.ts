@@ -185,13 +185,17 @@ export class Budget {
    * The overall check, then the squadron agent's own monthly cap: a call runs only when its worst case fits under both.
    * Free-tier models are still free; a $0 member cap refuses every paid call for that member.
    */
-  checkMember(member: string, memberCapUsd: number, agent: AgentKey, estInputTokens: number, maxOutputTokens: number): { ok: true } | { ok: false; reason: string } {
+  checkMember(member: string, memberCapUsd: number, agent: AgentKey, estInputTokens: number, maxOutputTokens: number, reserveUsd = 0): { ok: true } | { ok: false; reason: string } {
     const overall = this.check(agent, estInputTokens, maxOutputTokens);
     if (!overall.ok) return overall;
     const rate = this.rates[agent];
     if (rate.freeTier) return { ok: true };
     const worst = costUsd(rate, estInputTokens, maxOutputTokens);
     const spent = this.memberSpentUsd(member);
+    // Before a task starts, also demand a whole task's reserve, so the agent can't run out partway through.
+    if (reserveUsd > worst && spent + reserveUsd > memberCapUsd) {
+      return { ok: false, reason: `${member} has $${Math.max(0, memberCapUsd - spent).toFixed(4)} left of its $${memberCapUsd.toFixed(2)} monthly cap, less than the $${reserveUsd.toFixed(2)} a task needs to finish; it waits rather than stop partway` };
+    }
     if (spent + worst > memberCapUsd) {
       return { ok: false, reason: `${member}'s call could cost up to $${worst.toFixed(4)}; it has $${Math.max(0, memberCapUsd - spent).toFixed(4)} left of its $${memberCapUsd.toFixed(2)} monthly cap` };
     }

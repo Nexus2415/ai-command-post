@@ -52,39 +52,45 @@ export interface RosterAgent {
   monthlyCapUsd: number;
 }
 
-/** The founding squadron: six agents, all on Claude (the only AI the owner has switched on), $15 of caps in all. */
+/** The founding squadron: six agents, all on Claude (the only AI the owner has switched on), $50 of caps in all, matching ACP_MONTHLY_BUDGET_USD=50 (raised 2026-11-30). */
 export const ROSTER: readonly RosterAgent[] = Object.freeze([
   {
-    id: "commander", name: "Commander", section: "leadership", runsOn: "claude", monthlyCapUsd: 3,
+    id: "commander", name: "Commander", section: "leadership", runsOn: "claude", monthlyCapUsd: 8,
     role: "Turns the owner's objectives into plans, assigns steps to the right agents, reviews results and escalates anything that needs the owner's approval.",
     tools: ["linear.comment"],
   },
   {
-    id: "engineer", name: "Engineer", section: "systems", runsOn: "claude", monthlyCapUsd: 6,
+    id: "engineer", name: "Engineer", section: "systems", runsOn: "claude", monthlyCapUsd: 20,
     role: "Builds and maintains the platform's code as small draft pull requests with passing checks.",
     tools: ["github.read_file", "github.read_files", "github.list_tree", "github.search_issues", "github.open_pull_request", "github.update_pull_request", "github.pr_checks", "linear.comment"],
   },
   {
-    id: "inspector", name: "Inspector", section: "systems", runsOn: "claude", monthlyCapUsd: 2,
+    id: "inspector", name: "Inspector", section: "systems", runsOn: "claude", monthlyCapUsd: 8,
     role: "Independently checks other agents' work: reads the code and test results, and reports what is wrong. Never writes code.",
     tools: ["github.read_file", "github.read_files", "github.list_tree", "github.pr_checks", "vercel.list_deployments", "vercel.deployment_status", "linear.comment"],
   },
   {
-    id: "writer", name: "Writer", section: "production", runsOn: "claude", monthlyCapUsd: 2,
+    id: "writer", name: "Writer", section: "production", runsOn: "claude", monthlyCapUsd: 6,
     role: "Writes documents, proposals and reports as real Word files attached to the task.",
     tools: ["document.create", "firecrawl.scrape", "linear.comment"],
   },
   {
-    id: "researcher", name: "Researcher", section: "material", runsOn: "claude", monthlyCapUsd: 1,
+    id: "researcher", name: "Researcher", section: "material", runsOn: "claude", monthlyCapUsd: 4,
     role: "Researches markets, competitors and opportunities from public pages the task names, with sources.",
     tools: ["firecrawl.scrape", "linear.comment"],
   },
   {
-    id: "quartermaster", name: "Quartermaster", section: "material", runsOn: "claude", monthlyCapUsd: 1,
+    id: "quartermaster", name: "Quartermaster", section: "material", runsOn: "claude", monthlyCapUsd: 4,
     role: "Keeps the books: reports spend against caps and keeps records of what was produced and where it lives.",
     tools: ["vercel.list_deployments", "vercel.deployment_status", "linear.comment"],
   },
 ]);
+
+/**
+ * What a squadron agent must have left of its own cap before it STARTS a task, so it never runs dry partway through.
+ * Real Inspector reviews cost $0.65 to $1.30 (ARN-184, ARN-187; the second stopped mid-run with $0.07 left).
+ */
+export const TASK_RESERVE_USD = 1.5;
 
 const ID = /^[a-z][a-z0-9-]{1,30}$/;
 const NAME = /^[A-Z][A-Za-z0-9 ]{1,30}$/;
@@ -110,6 +116,7 @@ export function rosterProblems(roster: readonly RosterAgent[], budgetUsd: number
     if (!a.tools.length) out.push(`${who}: needs at least one tool`);
     if (!a.role || a.role.length > 300) out.push(`${who}: role must be 1-300 characters`);
     if (!Number.isFinite(a.monthlyCapUsd) || a.monthlyCapUsd < 0) out.push(`${who}: cap must be zero or more`);
+    if (a.monthlyCapUsd > 0 && a.monthlyCapUsd < TASK_RESERVE_USD) out.push(`${who}: a cap under $${TASK_RESERVE_USD} can never start a task`);
     total += Number.isFinite(a.monthlyCapUsd) ? a.monthlyCapUsd : 0;
   }
   if (total > budgetUsd + 1e-9) out.push(`caps add up to $${total}, more than the $${budgetUsd} monthly budget`);
