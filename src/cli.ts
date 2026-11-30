@@ -9,6 +9,8 @@ import { Budget } from "./budget.ts";
 import { loadConfig } from "./config.ts";
 import { DryRunStore, LinearStore, type TaskStore } from "./linear.ts";
 import { tick, workerModelFor, type Deps } from "./orchestrator.ts";
+import { appendFileSync } from "node:fs";
+import { chainFrom, wantsAnotherRun } from "./chain.ts";
 import { createTokenSource } from "./identity.ts";
 import { liveRefusal } from "./provenance.ts";
 import { buildClients } from "./providers.ts";
@@ -111,6 +113,13 @@ async function main() {
   if (cmd === "status" || cmd === "tick") {
     const r = await once();
     console.log(JSON.stringify(r, null, 2));
+    // Back-to-back runs (src/chain.ts): tell the workflow whether to start the next run now. Live runs only.
+    if (cmd === "tick" && process.env["GITHUB_OUTPUT"]) {
+      const chain = chainFrom(process.env["ACP_CHAIN"]);
+      const more = !cfg.dryRun && !halt && wantsAnotherRun(r, chain);
+      appendFileSync(process.env["GITHUB_OUTPUT"], `more=${more}\nnext_chain=${chain + 1}\n`);
+      console.log(more ? `Work moved forward; starting run ${chain + 1} of a chain of at most 12 next.` : "No next run: nothing moved forward this run.");
+    }
     return;
   }
   if (cmd === "run") {
