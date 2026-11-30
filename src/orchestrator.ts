@@ -13,7 +13,7 @@ import { ProviderError, type ChatMessage, type ModelClient } from "./providers.t
 import { currentDocumentReceipt, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
-import { ROSTER, rosterAgentFor, type RosterAgent } from "./roster.ts";
+import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
@@ -980,7 +980,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
     if (!member) busy.add(agent);
     // Check spend before claiming, so a budget-blocked agent never leaves a task stuck "in progress".
     const est = estimateTokens(t.description) + 1_000;
-    const pre = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, stepTokensFor(agent)) : d.budget.check(agent, est, stepTokensFor(agent));
+    const pre = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, stepTokensFor(agent), TASK_RESERVE_USD) : d.budget.check(agent, est, stepTokensFor(agent));
     if (!pre.ok) {
       report.waiting.push(`${t.identifier}: ${pre.reason}`);
       continue;

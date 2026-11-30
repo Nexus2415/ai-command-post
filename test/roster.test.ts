@@ -7,11 +7,13 @@ import { prPath } from "../src/tools.ts";
 const ok = ROSTER[1]!;
 const with_ = (patch: Partial<RosterAgent>): RosterAgent[] => ROSTER.map((a) => (a.id === ok.id ? { ...a, ...patch } : a));
 
-test("the founding squadron is valid: four sections, six agents, caps inside the $15 budget", () => {
-  assert.deepEqual(rosterProblems(ROSTER, 15), []);
+test("the founding squadron is valid: four sections, six agents, caps inside the $50 budget", () => {
+  assert.deepEqual(rosterProblems(ROSTER, 50), []);
+  assert.match(rosterProblems(ROSTER, 15).join("\n"), /more than the \$15 monthly budget/);
+  assert.match(rosterProblems(with_({ monthlyCapUsd: 1 }), 50).join("\n"), /can never start a task/);
   assert.deepEqual(Object.keys(SECTIONS), ["leadership", "production", "material", "systems"]);
   assert.equal(ROSTER.length, 6);
-  assert.equal(ROSTER.reduce((s, a) => s + a.monthlyCapUsd, 0), 15);
+  assert.equal(ROSTER.reduce((s, a) => s + a.monthlyCapUsd, 0), 50);
   assert.ok(ROSTER.every((a) => a.runsOn === "claude"), "only the AI the owner has switched on");
 });
 

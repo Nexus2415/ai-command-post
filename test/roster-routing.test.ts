@@ -82,19 +82,19 @@ test("each squadron agent has its own cap: a spent Researcher waits while the En
   const r = store.add({ title: "[Researcher] Find three competitors" });
   const budget = new Budget({ capUsd: 15, path: null, rates: DEFAULT_RATES }); // Claude is paid here
   const researcher = ROSTER.find((m) => m.id === "researcher")!;
-  // $0.99 of the Researcher's $1 already used this month.
-  budget.record({ agent: "claude", issue: "T-0", inputTokens: 0, outputTokens: 99_000, member: "researcher" });
-  assert.ok(Math.abs(budget.memberSpentUsd("researcher") - 0.99) < 1e-9);
+  // $3.99 of the Researcher's $4 already used this month: less than a whole task's reserve is left.
+  budget.record({ agent: "claude", issue: "T-0", inputTokens: 0, outputTokens: 399_000, member: "researcher" });
+  assert.ok(Math.abs(budget.memberSpentUsd("researcher") - 3.99) < 1e-9);
   const report = await tick(deps(store, { claude: scripted([]) }, budget));
   assert.equal(store.state(r.id), "unstarted", "never claimed, never stuck In Progress");
-  assert.ok(report.waiting.some((w) => w.includes("researcher's call could cost") && w.includes(`$${researcher.monthlyCapUsd.toFixed(2)} monthly cap`)));
+  assert.ok(report.waiting.some((w) => w.includes("less than the $1.50 a task needs to finish") && w.includes(`$${researcher.monthlyCapUsd.toFixed(2)} monthly cap`)));
 
   const e = store.add({ title: "[Engineer] Read the README" });
   const r2 = await tick(deps(store, { claude: scripted([done("Read it.")]) }, budget));
   assert.deepEqual(r2.worked, [`${e.identifier} done by Engineer`]);
   const entries = budget.snapshot().entries.filter((x) => x.issue === e.identifier);
   assert.ok(entries.length && entries.every((x) => x.member === "engineer"), "the ledger says which agent spent it");
-  assert.equal(budget.memberSpentUsd("researcher"), 0.99, "the Engineer's spend isn't charged to the Researcher");
+  assert.ok(Math.abs(budget.memberSpentUsd("researcher") - 3.99) < 1e-9, "the Engineer's spend isn't charged to the Researcher");
 });
 
 test("the member cap never loosens the overall budget", () => {
@@ -154,4 +154,14 @@ test("a squadron task's GitHub token comes from its model, so it keeps its GitHu
   await tick(d);
   assert.match(seen[0]![0]!.content, /- github\.read_file:/);
   assert.doesNotMatch(seen[0]![0]!.content, /github\.open_pull_request/, "still only the Inspector's tools");
+});
+
+test("an agent starts a task only with a whole task's reserve left, but a task already running can finish its steps", () => {
+  const b = new Budget({ capUsd: 50, path: null, rates: DEFAULT_RATES });
+  b.record({ agent: "claude", issue: "T-0", inputTokens: 0, outputTokens: 700_000, member: "inspector" }); // $7 of $8
+  const start = b.checkMember("inspector", 8, "claude", 2_000, 4_000, 1.5);
+  assert.equal(start.ok, false);
+  assert.ok(!start.ok && /waits rather than stop partway/.test(start.reason));
+  assert.equal(b.checkMember("inspector", 8, "claude", 2_000, 4_000).ok, true, "a mid-task step still fits under the cap");
+  assert.equal(b.checkMember("engineer", 20, "claude", 2_000, 4_000, 1.5).ok, true, "another agent's spend doesn't count");
 });
