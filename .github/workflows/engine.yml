@@ -6,8 +6,15 @@ on:
     # Off-peak minutes: GitHub often delays or drops schedules on the busy :00/:15/:30/:45 marks.
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+    inputs:
+      chain:
+        description: "Back-to-back run number (set by the engine itself; leave empty)"
+        required: false
+        default: ""
 permissions:
   contents: read
+  # Only so a run that moved work forward can start the next run (src/chain.ts). It can't change code or settings.
+  actions: write
 concurrency:
   group: acp-engine
   cancel-in-progress: false
@@ -29,8 +36,10 @@ jobs:
           key: acp-ledger-${{ github.run_id }}
           restore-keys: acp-ledger-
       - name: Run one cycle
+        id: tick
         run: node src/cli.ts tick
         env:
+          ACP_CHAIN: ${{ inputs.chain }}
           ACP_ACTIVE: ${{ vars.ACP_ACTIVE }}
           ACP_DRY_RUN: ${{ vars.ACP_DRY_RUN || 'true' }}
           ACP_MONTHLY_BUDGET_USD: ${{ vars.ACP_MONTHLY_BUDGET_USD || '0' }}
@@ -79,3 +88,10 @@ jobs:
         with:
           path: .acp
           key: acp-ledger-${{ github.run_id }}
+      # GitHub's schedule fires only every few hours in practice, so a run that moved work forward starts the next one.
+      # It queues behind this run (concurrency group above) and stops by itself when a run moves nothing (src/chain.ts).
+      - name: Start the next run
+        if: steps.tick.outputs.more == 'true'
+        run: gh workflow run engine.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain="${{ steps.tick.outputs.next_chain }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
