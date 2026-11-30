@@ -282,7 +282,7 @@
     const w = b.working[0];
     const leads = AGENTS.filter(x => !x.group && !x.suspended && x.key !== "codex").map(x => x.name).join(" · ");
     rank("Squadron lead", w ? [...new Set(b.working.map(x => x.leadName))].join(" · ") : leads, !!w);
-    rank("Agent", w ? b.working.map(x => (x.agent || "Direct") + " · " + x.issue).join(", ") : "Standing by", !!w);
+    rank("Agent", w ? b.working.map(x => (x.agent || "Direct") + " · " + x.issue).join(", ") : b.state === "idle" ? "Standing by" : "Unconfirmed", !!w);
     host.append(sig, text, chain);
   }
 

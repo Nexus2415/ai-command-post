@@ -82,7 +82,7 @@
         const agents = crew.filter(m => m.lead === k).map(m => ({ m, v: memberView(activity, m.id, nowMs) })).filter(x => x.v.state === "working");
         if (agents.length) agents.forEach(x => working.push({ lead: k, leadName: AI_NAME[k], agent: x.m.name, issue: x.v.issue, detail: x.v.detail }));
         else working.push({ lead: k, leadName: AI_NAME[k], agent: null, issue: v.issue, detail: v.detail });
-      } else if (v.state === "unknown") unsure.push(AI_NAME[k]);
+      } else if (v.state === "unknown") unsure.push(AI_NAME[k] + ": " + v.detail);
       else if (v.state === "completed" || v.state === "blocked") {
         const who = crew.filter(m => m.lead === k).map(m => ({ m, v: memberView(activity, m.id, nowMs) })).find(x => x.v.issue === v.issue && x.v.state === v.state);
         recent.push({ text: AI_NAME[k] + (who ? " › " + who.m.name : "") + " · " + v.label.toLowerCase() + " " + (v.issue || "a task") + (v.ago ? " · " + v.ago : ""), at: Date.parse(activity.agents[k].at) || 0 });
@@ -92,7 +92,7 @@
       const n = working.length;
       return { state: "working", headline: n + (n === 1 ? " agent working now" : " agents working now"), detail: working.map(w => w.leadName + (w.agent ? " › " + w.agent : "") + " · " + w.detail).join("  |  "), working };
     }
-    if (unsure.length) return { state: "unknown", headline: "Can't confirm every squadron", detail: unsure.join(", ") + ": status unknown", working: [] };
+    if (unsure.length) return { state: "unknown", headline: "Can't confirm every squadron", detail: unsure.join("  |  "), working: [] };
     recent.sort((a, b) => b.at - a.at);
     return { state: "idle", headline: "No agents working right now", detail: recent.length ? "Last: " + recent[0].text : "All squadrons standing by", working: [] };
   }
