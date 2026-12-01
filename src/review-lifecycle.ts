@@ -4,7 +4,7 @@
 // are not inputs. Incomplete or unbound facts give blocked_unknown, never a guess.
 import type { AgentKey } from "./config.ts";
 import type { PullFacts } from "./review-check.ts";
-import { codexState as runtimeCodexState, requestKey as runtimeRequestKey, chooseReviewer as runtimeChooseReviewer, projectCard as runtimeProjectCard } from "../api/_lib/review-runtime.js";
+import { sameReviewFamily, codexState as runtimeCodexState, requestKey as runtimeRequestKey, chooseReviewer as runtimeChooseReviewer, projectCard as runtimeProjectCard } from "../api/_lib/review-runtime.js";
 
 export const REVIEW_STATES = ["unassigned", "queued", "verified_reviewing", "changes_requested", "rework", "ready_for_owner_merge", "owner_held", "blocked_unknown"] as const;
 export type ReviewState = (typeof REVIEW_STATES)[number];
@@ -73,7 +73,7 @@ export function planRequests(cards: readonly Card[], ledger: ReadonlySet<string>
       if (done(card)) { plan.skipped.push({ key, why: "already requested for this head" }); continue; }
       seen.add(key); work[reviewer] = (work[reviewer] ?? 0) + 1;
       plan.assign.push({ card, reviewer, key });
-    } else if (card.state === "queued" && card.requestKey && card.activity.evidence==="none_observed" && card.reason.startsWith("Assigned to ") && card.assignedReviewer && ACTIVE.has(card.assignedReviewer) && eligible.includes(card.assignedReviewer) && card.assignedReviewer!==card.implementer && card.requestKey===requestKey(card.repo,card.pr,card.headSha,card.assignedReviewer)) {
+    } else if (card.state === "queued" && card.requestKey && card.activity.evidence==="none_observed" && card.reason.startsWith("Assigned to ") && card.assignedReviewer && ACTIVE.has(card.assignedReviewer) && eligible.includes(card.assignedReviewer) && !sameReviewFamily(card.assignedReviewer,card.implementer) && card.requestKey===requestKey(card.repo,card.pr,card.headSha,card.assignedReviewer)) {
       if (done(card)) { plan.skipped.push({ key: card.requestKey, why: "already requested for this head" }); continue; }
       seen.add(card.requestKey);
       plan.request.push({ card, key: card.requestKey });
