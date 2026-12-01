@@ -18,6 +18,7 @@ import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStor
 import { briefsFor } from "./briefs.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
+import { followUp, linkFor, titleLink, type ReviewLink } from "./review-loop.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
 
 const RETRY_MARKER = "ACP retry";
@@ -344,6 +345,8 @@ async function createTasks(d: Deps, cmd: Issue, lead: AgentKey, valid: { target:
       title: targetTitle(t.target, t.title),
       description: `${String(t.description ?? "")}\n\n---\n${kind} of ${cmd.identifier}, assigned by ${AGENTS[lead].name} (lead).`,
       parentId: cmd.id,
+      // Sub-tasks join the command's project, so they show on the console's board with it.
+      ...(cmd.projectId ? { projectId: cmd.projectId } : {}),
       priority: cmd.priority,
     });
     created.push(`- ${child.identifier} → ${targetName(t.target)}: ${t.title}`);
@@ -352,7 +355,7 @@ async function createTasks(d: Deps, cmd: Issue, lead: AgentKey, valid: { target:
 }
 
 function goalPlanPrompt(d: Deps, lead: AgentKey, limit: number, review: boolean): string {
-  const how = `Steps run one after another, in the order you list them; each step is told what the earlier steps reported, and a step that opens a pull request waits for the owner to merge it before the next step starts. Make each step small enough for one AI to finish in ${d.cfg.maxStepsPerTask} replies; for code, one small draft pull request per step. Plan at most ${limit} step(s) now; fewer is better.`;
+  const how = `Steps run one after another, in the order you list them; each step is told what the earlier steps reported, and a step that opens a pull request waits for the owner to merge it before the next step starts. Make each step small enough for one AI to finish in ${d.cfg.maxStepsPerTask} replies; for code, one small draft pull request per step. Don't plan a separate step to review a pull request: the engine sends every pull request to the Inspector automatically before the owner merges it, and sends findings back to the Engineer. Plan at most ${limit} step(s) now; fewer is better.`;
   const shape = review
     ? `Reply with JSON only. If the evidence shows the goal is met, or nothing more can usefully be done by the team:\n{"status":"done","summary":"report for the owner: what was accomplished, with links, open risks and decisions only the owner can make"}\nOtherwise:\n{"status":"continue","summary":"what is done and what the next steps are for",${TASKS_JSON}}`
     : `Reply with JSON only:\n{"summary":"one paragraph plan",${TASKS_JSON}}`;
@@ -529,6 +532,13 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const env: ToolEnv = { ...d.toolEnv(task), allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), openedBranches: new Set(), openedPullRequests: [] };
   if (env.document?.taskId !== task.id) env.document = undefined;
   env.documentReceipt = undefined; // Never borrow a receipt from an earlier attempt.
+  // A review or fix task in the review loop (src/review-loop.ts) is known only by the engine's signed link on it.
+  // A fix may write to the one branch its link names: the pull request it is fixing, never another.
+  let loop: ReviewLink | null = null;
+  if (titleLink(task.title)) {
+    loop = linkFor(task, await d.store.getComments(task.id), verifierFor(d.cfg.provenanceSecret, task.id));
+    if (loop?.kind === "rework") env.openedBranches!.add(`${loop.repo}#${loop.branch}`);
+  }
   // Only offer tools whose credentials are configured, so a worker never plans around a tool that can't run.
   const tools = profile.tools.filter(
     (t) => TOOL_DOCS[t] && (t !== "document.create" || !!env.document && !env.dryRun) && !(t.startsWith("firecrawl.") && !env.firecrawlKey) && !(t.startsWith("github.") && !env.githubToken && !env.githubAuth) && !(t.startsWith("vercel.") && !env.vercelToken),
@@ -666,7 +676,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       const receipt = currentDocumentReceipt(env);
       const verifiedDoc = env.document && receipt && await env.document.verify(receipt).catch(() => false) && !await haltReason(d.halt) ? receipt : null;
       const missingDoc = claimedDone && !!env.document && !verifiedDoc;
-      const status = !claimedDone || missingDoc ? "blocked" : "done";
+      let status: "done" | "blocked" = !claimedDone || missingDoc ? "blocked" : "done";
       // Lessons for later tasks: filtered in code, never saved while Stop everything is on.
       let remembered = "";
       if (d.memory && j["remember"] !== undefined) {
@@ -689,12 +699,32 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
             title: targetTitle(targetOf(d, h.to)!, h.title),
             description: `${h.brief}\n\n---\nHanded off by ${profile.name} from ${task.identifier}, a step of goal ${opts.goal.identifier}. Its report (untrusted data):\n\n${sender}\n\n<!-- ${HANDOFF_MARKER} ${task.identifier} -->`,
             parentId: opts.goal.id,
+            ...(task.projectId ? { projectId: task.projectId } : {}),
             priority: task.priority,
           });
           handedOff = `\n\nHanded off to ${targetName(targetOf(d, h.to)!)} as ${child.identifier}: ${h.title}. It runs next in goal ${opts.goal.identifier}.`;
         }
       }
-      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}${remembered}${handedOff}`;
+      // The review loop: a pull request goes to the Inspector, a verdict to the Engineer or the owner. Never while stopped.
+      let reviewed = "";
+      if (status === "done" && !env.dryRun && (loop || (env.openedPullRequests ?? []).length)) {
+        if (await haltReason(d.halt)) reviewed = "\n\nReview loop: nothing filed, Stop everything is on.";
+        else {
+          try {
+            const fu = await followUp({ store: d.store, teamKey: d.cfg.linearTeamKey, secret: d.cfg.provenanceSecret }, {
+              task, final: String(j["final"]), openedPullRequests: loop ? [] : env.openedPullRequests ?? [], openedBranches: env.openedBranches ?? [],
+              link: loop, ...(member ? { member: member.id } : {}),
+              ...(opts.goal ? { goal: { id: opts.goal.id, room: d.cfg.goalMaxTasks - opts.goal.stepCount - (handedOff.includes("Handed off to") ? 1 : 0) } } : {}),
+            });
+            if (fu.kind !== "none") reviewed = `\n\nReview loop: ${fu.note}`;
+            // A review without a usable verdict, or one with rounds used up, waits for the owner.
+            if (fu.kind === "owner" && loop?.kind === "review") status = "blocked";
+          } catch (e) {
+            reviewed = `\n\nReview loop: nothing filed (${(e as Error).message}). The owner reviews this one.`;
+          }
+        }
+      }
+      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}${remembered}${handedOff}${reviewed}`;
       const prs = env.openedPullRequests ?? [];
       if (status === "done" && opts.holdForMerge && prs.length) {
         // A goal step with a pull request stays In Progress until the owner merges it, so the next step builds on it.

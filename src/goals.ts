@@ -14,6 +14,7 @@
 // stopping, never toward more runs. Spend stays inside ACP_MONTHLY_BUDGET_USD through the same budget check as every
 // other call, and the Stop everything switch halts a goal at any point, as it halts everything else.
 import type { Issue } from "./linear.ts";
+import { titleLink } from "./review-loop.ts";
 
 export const GOAL_TITLE = /^\s*\[goal\]/i;
 export const RUN_MARKER = "ACP goal run";
@@ -70,9 +71,13 @@ export function stepFinished(i: Issue): boolean {
 
 /** Why a goal step must wait for an earlier one, or null when it may run now. */
 export function stepGate(step: Issue, steps: Issue[]): string | null {
+  // A review or fix of an earlier step's pull request (src/review-loop.ts) runs while that step waits for the owner's
+  // merge: reviewing before the merge is the point. The title only lets it run early; it grants nothing else.
+  const loop = titleLink(step.title);
   for (const s of steps) {
     if (s.id === step.id) return null;
     if (stepFinished(s)) continue;
+    if (loop && s.stateType === "started" && s.identifier === loop.source) continue;
     if (s.stateType === "canceled") return `earlier step ${s.identifier} was blocked, so the goal is paused until it is retried (move it to Todo) or skipped (mark it Duplicate)`;
     if (s.stateType === "started") return `earlier step ${s.identifier} is In Progress (its pull request waits for the owner's merge, or it is still running)`;
     return `earlier step ${s.identifier} isn't finished yet`;

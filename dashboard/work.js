@@ -65,7 +65,9 @@
   const validIssueId = id => typeof id === "string" && /^ARN-[1-9]\d{0,8}$/.test(id);
   const validThread = (j,id) => j?.issue?.id === id && typeof j.issue.description === "string" && typeof j.hasPreviousPage === "boolean" && Array.isArray(j.comments) && j.comments.every(c => c && typeof c.id === "string" && typeof c.body === "string" && Number.isFinite(Date.parse(c.createdAt)));
   const validOverview = o => !!o && Array.isArray(o.issues) && typeof o.hasNextPage === "boolean" && Number.isFinite(Date.parse(o.fetchedAt)) && o.issues.every(it => it && validIssueId(it.id) && Object.hasOwn(RANK,it.lane)) && new Set(o.issues.map(it => it.id)).size === o.issues.length;
-  const api = { counts, tab, activeWork, ownerName, resultBy, label, safeUrl, greeting, TABS, taskLive, validIssueId, validThread, validOverview };
+  // ARN-176: the review loop line the server derived from Linear (api/_lib/review-status.js). Plain text only.
+  const reviewText = it => (typeof it?.review?.text === "string" && it.review.text.length <= 80 ? it.review.text : "");
+  const api = { reviewText, counts, tab, activeWork, ownerName, resultBy, label, safeUrl, greeting, TABS, taskLive, validIssueId, validThread, validOverview };
   root.ACPWork = api;
   if (typeof document === "undefined") return;
 
@@ -137,6 +139,8 @@
     const by = resultBy(it);
     sub.append(el("span", null, (it.id ? it.id + " · " : "") + ownerName(it.owner) + (by ? " · " + by : "")), el("span", "ax-pill " + (it.lane || ""), label(it.lane)));
     if (assignedActive || live) sub.append(el("span", "ax-live-unknown", live ? "Recent worker heartbeat" : "Live activity unverified"));
+    const review = reviewText(it);
+    if (review) sub.append(el("span", "ax-review-status", review));
     main.append(sub);
     a.append(ico, main);
     a.append(icon(CHEV, "ax-chev"));
