@@ -292,10 +292,12 @@ async function callModel(
   if (!ok.ok) return { blocked: ok.reason };
   // Reserve the worst-case charge before the request. A paid call can be billed even when the response is lost
   // (timeout, dropped connection, malformed body), so recording only after success would let retries exceed the cap.
-  d.budget.record({ agent, issue: issue.identifier, inputTokens: est, outputTokens: maxOut, ...(member ? { member: member.id } : {}) });
+  const reserved = d.budget.record({ agent, issue: issue.identifier, inputTokens: est, outputTokens: maxOut, ...(member ? { member: member.id } : {}) });
   // Every check passed and the call is about to go out: only now is the worker really working (ARN-163).
   if (onAdmitted) await onAdmitted();
   const r = await client.chat(messages, { maxOutputTokens: maxOut });
+  // ARN-172: settle against the provider's own usage report. A failed or lost call keeps its worst-case reservation.
+  if (r.reportedUsage && reserved.id) d.budget.settle(reserved.id, r.reportedUsage);
   if (meta) meta.truncated = r.truncated === true;
   return r.text;
 }
@@ -1100,7 +1102,7 @@ async function publishStatus(d: Deps, report: TickReport, score?: Scorecard): Pr
     dryRun: d.cfg.dryRun,
     lead: d.cfg.defaultLead,
     agentsOnline: Object.keys(d.clients),
-    budget: { month: b.month, spentUsd: b.spentUsd, capUsd: b.capUsd, calls: b.calls, ledgerProblem: b.ledgerProblem },
+    budget: { month: b.month, spentUsd: b.spentUsd, capUsd: b.capUsd, calls: b.calls, ledgerProblem: b.ledgerProblem, reportedUsd: b.reportedUsd, unreportedCalls: b.unreportedCalls, settleActual: b.settleActual },
     counts: {
       planned: report.planned.length,
       worked: report.worked.length,
