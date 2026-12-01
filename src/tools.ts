@@ -242,7 +242,13 @@ async function gh(env: ToolEnv, path: string, init: RequestInit = {}): Promise<a
     signal: AbortSignal.timeout(30_000),
   });
   const j: any = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`GitHub ${res.status}: ${j.message ?? "request failed"}`);
+  if (!res.ok) {
+    // Say which call failed and, on a refusal, which app permission GitHub wants (its x-accepted-github-permissions
+    // header), so a 403 tells the owner exactly what to tick instead of leaving everyone guessing.
+    const need = res.headers?.get?.("x-accepted-github-permissions");
+    const where = `${init.method ?? "GET"} ${path.split("?")[0]}`;
+    throw new Error(`GitHub ${res.status}: ${j.message ?? "request failed"} (${where}${need ? `; app permission needed: ${need}` : ""})`);
+  }
   return j;
 }
 

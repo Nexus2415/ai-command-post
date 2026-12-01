@@ -147,3 +147,19 @@ test("only Claude, the coder, gets the fix tools", () => {
   assert.ok(AGENTS.claude.tools.includes("github.update_pull_request") && AGENTS.claude.tools.includes("github.pr_checks"));
   for (const k of ["chatgpt", "gemini", "perplexity"] as const) assert.ok(!AGENTS[k].tools.includes("github.update_pull_request"), k);
 });
+
+test("a refused GitHub call names the call and the app permission GitHub says it needs", async () => {
+  const f = (async (url: string) => {
+    const u = new URL(url);
+    if (u.pathname === `/repos/${REPO}/pulls/7`) return Response.json({ head: { sha: SHA } });
+    return new Response(JSON.stringify({ message: "Resource not accessible by integration" }), {
+      status: 403, headers: { "x-accepted-github-permissions": "checks=read" },
+    });
+  }) as unknown as typeof fetch;
+  const env: ToolEnv = {
+    githubToken: "t", dryRun: false, f, policy: { allowPullRequests: true, allowedRepos: [REPO] },
+    comment: async () => {}, requestApproval: async () => {}, openedBranches: new Set(), sleep: async () => {},
+  };
+  const out = await runTool({ tool: "github.pr_checks", input: { repo: REPO, pr: 7 } }, TOOLS, env);
+  assert.match(JSON.stringify(out), /GitHub 403: Resource not accessible by integration \(GET \/repos\/acme\/app\/commits\/a+\/check-runs; app permission needed: checks=read\)/);
+});
