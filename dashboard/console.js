@@ -359,17 +359,47 @@
         ? GOAL_EXPLANATION
         : "Command · filed in Linear as a new command. The engine works it on a later run only while the engine is switched on; this page can't confirm that.";
     $("cSend").textContent = k === "question" ? "Ask question" : k === "goal" ? "Start goal" : "Send command";
+    $("cPics").hidden = k !== "goal";
+  }
+  // Goal reference pictures (ARN-164): at most 2, shrunk here to 1568 px on the longest side as JPEG, so a phone
+  // photo stays small and the model reads it without scaling. The server checks and stores them in Linear.
+  const MAX_PICS = 2, PIC_SIDE = 1568;
+  function pickedPictures() {
+    return Array.from(($("cImages") && $("cImages").files) || []).slice(0, MAX_PICS);
+  }
+  function showPictures() {
+    const all = ($("cImages") && $("cImages").files) || [];
+    const picked = pickedPictures();
+    $("cPicsNote").textContent = picked.length
+      ? picked.map(f => f.name).join(", ") + (all.length > MAX_PICS ? " (only the first " + MAX_PICS + " are used)" : "")
+      : "Optional: up to 2 reference pictures (a sketch, a screenshot, a design you like). The squadron sees them.";
+  }
+  async function shrinkPicture(file) {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, PIC_SIDE / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(bmp.width * scale)); c.height = Math.max(1, Math.round(bmp.height * scale));
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); // transparent areas become white, not black
+    g.drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise((ok, no) => c.toBlob(b => (b ? ok(b) : no(new Error("Couldn't read " + file.name + "."))), "image/jpeg", 0.85));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return { data: btoa(bin) };
   }
   async function send() {
     if (busy) return;
     let body;
     try { body = intakeBody(intent, $("cText").value); } catch (e) { setMsg($("cSendMsg"), e.message, "warn"); return; }
     // One idempotency key per draft: a retry of the same text can't file a second issue.
-    const draft = intent + "\n" + body.text;
+    const pics = intent === "goal" ? pickedPictures() : [];
+    const draft = intent + "\n" + body.text + "\n" + pics.map(f => f.name + ":" + f.size).join(",");
     if (!pendingKey || pendingKey.draft !== draft) pendingKey = { draft, key: crypto.randomUUID() };
     body.idempotencyKey = pendingKey.key;
     busy = true; $("cSend").disabled = true; setMsg($("cSendMsg"), "Sending…", "");
     try {
+      if (pics.length) body.images = await Promise.all(pics.map(shrinkPicture));
       const j = await post("/api/intake", body);
       if (!j || typeof j !== "object" || Array.isArray(j) || typeof j.identifier !== "string" || !api.isIssueId(j.identifier)) {
         throw new Error("Invalid receipt from server. Nothing was confirmed as received. Retry with the same draft.");
@@ -383,6 +413,7 @@
         $("cSendMsg").appendChild(b);
       }
       $("cText").value = "";
+      if ($("cImages")) { $("cImages").value = ""; showPictures(); }
       loadOverview();
     } catch (e) { setMsg($("cSendMsg"), e.message, "err"); }
     finally { busy = false; $("cSend").disabled = false; }
@@ -394,6 +425,7 @@
     document.querySelectorAll("#cIntent button").forEach(b => { b.onclick = () => setIntent(b.dataset.intent); });
     setIntent("command");
     $("cSend").onclick = send;
+    if ($("cImages")) $("cImages").onchange = showPictures;
     $("cText").addEventListener("keydown", ev => {
       // Ctrl/Cmd+Enter sends; plain Enter keeps newlines for multi-line commands.
       if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); send(); }

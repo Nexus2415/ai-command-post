@@ -332,3 +332,39 @@ test("the planner and the step worker both get the standing brief of the repo th
   assert.match(workerSeen[0]![1]!.content, /CITY CHARTER/, "the step's worker sees it too (through the goal context)");
   assert.ok(read.every((r) => r === "Nexus2415/arnexyia-city"), "only the named repo's brief is read");
 });
+
+test("reference images (ARN-164): the lead and every step see the goal's pictures; budget counts them", async () => {
+  const store = new MemoryStore();
+  const pic = "https://uploads.linear.app/org/aaa/bbb";
+  const goal = store.add({ title: "[Goal] Build a page like this", description: `Make it look like the picture.\n\n![sketch](${pic})\n![elsewhere](https://evil.example/x.png)` });
+  const leadSeen: ChatMessage[][] = [];
+  const workerSeen: ChatMessage[][] = [];
+  const claude = scripted([planReply(1)], leadSeen);
+  const chatgpt = scripted([done("Built it.")], workerSeen);
+  const fetched: string[] = [];
+  const d: Deps = { ...deps(store, { claude, chatgpt }), images: async (url) => { fetched.push(url); return { mediaType: "image/png", data: "iVBORw0K" }; } };
+
+  await tick(d);
+  const plan = leadSeen[0]!.find((m) => m.role === "user")!;
+  assert.deepEqual(plan.images, [{ mediaType: "image/png", data: "iVBORw0K" }], "the planner gets the picture");
+  assert.match(plan.content, /1 reference image\(s\) from the owner are attached/);
+  const [step] = store.kids(goal.id);
+  assert.ok(step!.description.includes(`![reference 1](${pic})`), "the step carries the goal's picture link");
+  assert.ok(!step!.description.includes("evil.example"), "only Linear uploads are carried");
+
+  await tick(d);
+  assert.deepEqual(workerSeen[0]!.find((m) => m.role === "user")!.images?.length, 1, "the worker sees the picture too");
+  assert.deepEqual(fetched, [pic, pic], "only the Linear upload was ever downloaded");
+});
+
+test("reference images: a picture that can't be loaded is named, never guessed, and the work still runs", async () => {
+  const store = new MemoryStore();
+  store.add({ title: "[ChatGPT] Match the screenshot", description: "![shot](https://uploads.linear.app/org/x/y)" });
+  const seen: ChatMessage[][] = [];
+  const d: Deps = { ...deps(store, { chatgpt: scripted([done("ok")], seen) }), images: async () => { throw new Error("Linear answered 404"); } };
+  const r = await tick(d);
+  assert.deepEqual(r.worked, ["T-1 done by ChatGPT"]);
+  const user = seen[0]!.find((m) => m.role === "user")!;
+  assert.equal(user.images, undefined);
+  assert.match(user.content, /Could not load reference 1: Linear answered 404\. Don't guess/);
+});

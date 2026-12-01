@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { hasSitePassword, isSameOrigin } from "./_lib/site-auth.js";
+import { MAX_GOAL_IMAGES, MAX_IMAGE_BASE64, readGoalImages, uploadGoalImages } from "./_lib/goal-images.js";
 
 // Owner command/question intake. Scope is fixed here, never taken from the browser.
 const LINEAR = "https://api.linear.app/graphql";
@@ -8,6 +9,8 @@ export const PROJECT_ID = "e8cf8cda-3347-4310-aea5-e6b7c7b95b4f"; // Arnexyia La
 export const COMMAND_MARKER = "Command issued from AI Command Post"; // must match src/orchestrator.ts
 export const MAX_TEXT = 4000;
 const MAX_BODY = 8192;
+// A goal may carry up to two shrunk pictures (ARN-164); only then is a larger body accepted.
+const MAX_BODY_WITH_IMAGES = MAX_BODY + MAX_GOAL_IMAGES * (MAX_IMAGE_BASE64 + 200);
 const LEADS = { gemini: "Gemini", claude: "Claude", chatgpt: "ChatGPT", perplexity: "Perplexity" };
 // Owner suspension (ARN-43, 2026-10-09; ARN-115). Must match SUSPENDED_AGENTS in src/config.ts (a test checks).
 // A suspended lead is refused even when ACP_DEFAULT_LEAD and ACP_INTAKE_ALLOWED_LEADS both name it.
@@ -48,7 +51,7 @@ export const GOAL_LIMITS = Object.freeze([
 // Neither intent may smuggle the engine marker: only the server adds it, and only for commands.
 const neutralize = t => t.replaceAll(COMMAND_MARKER, "[command marker removed]");
 
-export function buildIssue(intent, text, lead, at) {
+export function buildIssue(intent, text, lead, at, imageLinks = []) {
   const clean = neutralize(text);
   const first = clean.split("\n")[0].slice(0, 120);
   const stamp = `- Submitted: ${at}\n- Channel: ACP owner console (site password verified; this is not proof of who typed it)`;
@@ -67,7 +70,7 @@ export function buildIssue(intent, text, lead, at) {
     const outcome = first.replace(/^\s*(\[[^\]]{0,40}\]\s*)+/, "").trim() || "Untitled goal";
     return {
       title: `[Goal] ${outcome}`,
-      description: `**Goal set from AI Command Post**\n\n- Lead AI: ${name}\n${stamp}\n- Intent: goal\n\n## Outcome\n\n${clean}\n\n## Limits (set by the server)\n\n${GOAL_LIMITS.map(l => `- ${l}`).join("\n")}`,
+      description: `**Goal set from AI Command Post**\n\n- Lead AI: ${name}\n${stamp}\n- Intent: goal\n\n## Outcome\n\n${clean}${imageLinks.length ? `\n\n## Reference pictures from the owner\n\n${imageLinks.join("\n")}` : ""}\n\n## Limits (set by the server)\n\n${GOAL_LIMITS.map(l => `- ${l}`).join("\n")}`,
     };
   }
   return {
@@ -97,16 +100,20 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
   if (!isSameOrigin(req)) return error(403, "Cross-site requests are not allowed.");
   let body;
   try {
-    if (typeof req.body === "string" && Buffer.byteLength(req.body) > MAX_BODY) return error(413, "Request too large.");
+    if (typeof req.body === "string" && Buffer.byteLength(req.body) > (req.body.includes('"images"') ? MAX_BODY_WITH_IMAGES : MAX_BODY)) return error(413, "Request too large.");
     body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
   } catch { return error(400, "Invalid JSON."); }
   if (!body || typeof body !== "object" || Array.isArray(body)) return error(400, "Invalid request.");
-  if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY) return error(413, "Request too large.");
+  const size = Buffer.byteLength(JSON.stringify(body));
+  if (size > (Object.hasOwn(body, "images") ? MAX_BODY_WITH_IMAGES : MAX_BODY)) return error(413, "Request too large.");
   if (["team", "teamId", "project", "projectId", "title", "description", "lead"].some(k => Object.hasOwn(body, k))) {
     return error(400, "Scope and formatting are fixed by the server.");
   }
   const { intent, text, idempotencyKey } = body;
   if (intent !== "command" && intent !== "question" && intent !== "goal") return error(400, "intent must be command, goal or question.");
+  if (Object.hasOwn(body, "images") && intent !== "goal") return error(400, "Pictures can only be added to a goal.");
+  const pictures = readGoalImages(body.images);
+  if (pictures.error) return error(400, pictures.error);
   if (typeof text !== "string" || !text.trim()) return error(400, "Text is required.");
   if (text.length > MAX_TEXT) return error(413, `Text is limited to ${MAX_TEXT} characters.`);
   if (typeof idempotencyKey !== "string" || !KEY_RE.test(idempotencyKey)) return error(400, "idempotencyKey is required (16-64 letters, digits, - or _).");
@@ -116,7 +123,14 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
     return error(503, "Commands and goals are paused: no AI lead is authorized for new work. Nothing was filed. Questions still work.");
   }
   const id = issueIdFor(idempotencyKey);
-  const { title, description } = buildIssue(intent, text.trim(), lead, now().toISOString());
+  // Pictures go to Linear's private storage first, so the goal is filed with its links or not at all.
+  let imageLinks = [];
+  try {
+    if (pictures.images.length) imageLinks = await uploadGoalImages(pictures.images, (q, v) => gql(env, f, q, v), f);
+  } catch {
+    return error(502, "The pictures could not be stored in Linear. Nothing was filed; try again.");
+  }
+  const { title, description } = buildIssue(intent, text.trim(), lead, now().toISOString(), imageLinks);
   try {
     const created = await gql(env, f, CREATE, { input: { id, teamId: TEAM_ID, projectId: PROJECT_ID, title, description, priority: 0 } });
     const issue = created.data?.issueCreate?.issue;
