@@ -16,6 +16,7 @@ import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
 import { briefsFor } from "./briefs.ts";
+import { documentFormat } from "./document-linear.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
 import { followUp, linkFor, titleLink, type ReviewLink } from "./review-loop.ts";
@@ -554,7 +555,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     ? "\n- If you open or update a pull request, call github.pr_checks before finishing. Report done only when it says ALL PASSED, and put the PR link and that result in your final report. If it says no checks (or no real checks) have run yet, or STILL RUNNING, call it again: that is not a result. If checks fail, read the failing lines, fix them with github.update_pull_request, and check again. If you run out of replies first, report blocked with what still fails."
     : "";
   const docRule = tools.includes("document.create")
-    ? "\n- This task asks for a Word document. Write it with document.create (it is attached to this task for the owner), then finish with a short summary of what it contains. The task only counts as done once the document is created and confirmed."
+    ? `\n- This task asks for a ${documentFormat(task) === "pdf" ? "PDF (use a filename ending in .pdf)" : "Word document (use a filename ending in .docx)"}. Write it with document.create (it is attached to this task for the owner), then finish with a short summary of what it contains. The task only counts as done once the document is created and confirmed.`
     : "";
   // Handoff (agent to agent): a goal step may pass the next piece of work to another online agent, within the step cap.
   const online = [

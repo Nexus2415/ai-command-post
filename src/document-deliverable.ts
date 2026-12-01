@@ -2,6 +2,8 @@
 import { createHash } from "node:crypto";
 import { harmCheck } from "./policy.ts";
 export const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+/** Formats the engine can write (ARN-169 Word, ARN-195 PDF). */
+export type DocumentMime = typeof DOCX_MIME | "application/pdf";
 const uuid = (x: unknown): x is string => typeof x === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const digest = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 const text = (x: unknown, max: number): x is string => typeof x === "string" && x.trim().length>0 && x.length<=max && !/[\u0000-\u001f\u007f\ufffe\uffff\uD800-\uDFFF]/u.test(x);
@@ -21,17 +23,26 @@ function zip(entries:readonly [string,string][]):Buffer {
   const directory=Buffer.concat(central),end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(entries.length,8);end.writeUInt16LE(entries.length,10);end.writeUInt32LE(directory.length,12);end.writeUInt32LE(offset,16);
   return Buffer.concat([...local,directory,end]);
 }
-export function renderDocx(input:unknown):{filename:string;mime:typeof DOCX_MIME;data:Buffer;sha256:string}{
+/** A checked document specification, shared by every format: a title and 1-12 headed sections of 1-12 paragraphs. */
+export type DocumentSpec = {filename:string;title:string;sections:{heading:string;paragraphs:string[]}[]};
+export function documentSpec(input:unknown,ext:"docx"|"pdf"):DocumentSpec{
   const fail=():never=>{throw new Error("Invalid or unsupported document specification");};
   if(!input || typeof input!=="object" || Array.isArray(input))return fail();
   const x=input as Record<string,unknown>;
-  if(Object.keys(x).sort().join(",")!=="filename,sections,title" || typeof x["filename"]!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.docx$/.test(x["filename"]) || !text(x["title"],200) || !Array.isArray(x["sections"]) || x["sections"].length<1 || x["sections"].length>12)return fail();
-  const parts=[paragraph(x["title"],true,36)],all=[x["title"]];
+  if(Object.keys(x).sort().join(",")!=="filename,sections,title" || typeof x["filename"]!=="string" || !new RegExp(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\\.${ext}$`).test(x["filename"]) || !text(x["title"],200) || !Array.isArray(x["sections"]) || x["sections"].length<1 || x["sections"].length>12)return fail();
+  const sections:DocumentSpec["sections"]=[],all=[x["title"]];
   for(const row of x["sections"]){
     if(!row || typeof row!=="object" || Array.isArray(row) || Object.keys(row).sort().join(",")!=="heading,paragraphs" || !text(row.heading,200) || !Array.isArray(row.paragraphs) || row.paragraphs.length<1 || row.paragraphs.length>12 || !row.paragraphs.every((s:unknown)=>text(s,2500)))return fail();
-    all.push(row.heading,...row.paragraphs);parts.push(paragraph(row.heading,true,28),...row.paragraphs.map((s:string)=>paragraph(s)));
+    all.push(row.heading,...row.paragraphs);sections.push({heading:row.heading,paragraphs:[...row.paragraphs]});
   }
   if(Buffer.byteLength(all.join("\n"))>40000 || harmCheck(all.join("\n")))return fail();
+  return {filename:x["filename"],title:x["title"],sections};
+}
+export function renderDocx(input:unknown):{filename:string;mime:typeof DOCX_MIME;data:Buffer;sha256:string}{
+  const spec=documentSpec(input,"docx");
+  const parts=[paragraph(spec.title,true,36)];
+  for(const row of spec.sections)parts.push(paragraph(row.heading,true,28),...row.paragraphs.map((s:string)=>paragraph(s)));
+  const x={filename:spec.filename};
   const data=zip([
     ["[Content_Types].xml",'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'],
     ["_rels/.rels",'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'],
@@ -40,7 +51,7 @@ export function renderDocx(input:unknown):{filename:string;mime:typeof DOCX_MIME
   return {filename:x["filename"],mime:DOCX_MIME,data,sha256:digest(data)};
 }
 export type DocumentGrant = {artifactId:string;taskId:string;projectId:string;threadId:string;principal:string;runId:string;expiresAt:number;syntheticOnly:true;maxBudgetMicros:0};
-export type DocumentReceipt = {artifactId:string;taskId:string;projectId:string;threadId:string;filename:string;mime:typeof DOCX_MIME;bytes:number;sha256:string;
+export type DocumentReceipt = {artifactId:string;taskId:string;projectId:string;threadId:string;filename:string;mime:DocumentMime;bytes:number;sha256:string;
   /** Where the owner opens it, when the storage has an address (Linear attachments). Not part of the identity match. */
   url?:string};
 export type DocumentRow = {receipt:DocumentReceipt;data:Buffer};

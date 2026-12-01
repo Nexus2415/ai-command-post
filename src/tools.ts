@@ -559,7 +559,7 @@ export const TOOL_DOCS: Record<string, string> = {
   "firecrawl.search": '{"query":"text","limit?":5} — web search',
   "firecrawl.scrape": '{"url":"https://..."} — fetch one page as markdown',
   "linear.comment": '{"body":"markdown"} — post a progress note on your task',
-  "document.create": '{"filename":"report.docx","title":"Report","sections":[{"heading":"Summary","paragraphs":["Text"]}]} — create one private DOCX deliverable and return its verified receipt; only when explicitly available',
+  "document.create": '{"filename":"report.docx","title":"Report","sections":[{"heading":"Summary","paragraphs":["Text"]}]} — create one private document (filename ending .docx for Word or .pdf for PDF, as the task asks) and return its verified receipt; only when explicitly available',
   "vercel.list_deployments": '{"project?":"name or id","teamId?":"team_...","limit?":10} — list recent Vercel deployments (read-only)',
   "vercel.deployment_status": '{"id":"dpl_... or url","teamId?":"team_..."} — state and error of one deployment (read-only)',
 };

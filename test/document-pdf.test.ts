@@ -1,0 +1,98 @@
+// ARN-195 (ARN-12 A08): PDF deliverables through the same verified Linear path as Word documents.
+// Fakes only: no real Linear, no models.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createHash } from "node:crypto";
+import { renderPdf, PDF_MIME } from "../src/document-pdf.ts";
+import { documentFormat, linearDocumentCapability, wantsDocument, type LinearAttachment, type LinearFilePorts } from "../src/document-linear.ts";
+
+const spec = (over: object = {}) => ({ filename: "product-brief.pdf", title: "Synthetic product brief", sections: [{ heading: "Findings", paragraphs: ["Demand looks real (synthetic).", "Price: €9 — “printable” planner…"] }], ...over });
+
+/** Checks the file is well formed: header, every xref offset lands on its object, startxref lands on xref. */
+function structure(pdf: Buffer) {
+  const s = pdf.toString("latin1");
+  assert.ok(s.startsWith("%PDF-1.4\n"));
+  assert.ok(s.endsWith("%%EOF\n"));
+  const xrefAt = Number(/startxref\n(\d+)\n%%EOF\n$/.exec(s)![1]);
+  assert.equal(s.slice(xrefAt, xrefAt + 5), "xref\n");
+  const [, count] = /xref\n0 (\d+)\n/.exec(s.slice(xrefAt))!;
+  const offsets = [...s.slice(xrefAt).matchAll(/^(\d{10}) 00000 n $/gm)].map((m) => Number(m[1]));
+  assert.equal(offsets.length, Number(count) - 1);
+  offsets.forEach((o, i) => assert.equal(s.slice(o, o + `${i + 1} 0 obj`.length), `${i + 1} 0 obj`, `object ${i + 1} offset`));
+  for (const m of s.matchAll(/<< \/Length (\d+) >>\nstream\n/g)) assert.equal(s.slice(m.index! + m[0].length + Number(m[1]), m.index! + m[0].length + Number(m[1]) + 10), "\nendstream");
+  return s;
+}
+
+test("renders a well-formed, deterministic, text-only PDF", () => {
+  const a = renderPdf(spec()), b = renderPdf(spec());
+  assert.equal(a.mime, PDF_MIME);
+  assert.equal(a.sha256, b.sha256, "same content, same bytes");
+  assert.equal(a.sha256, createHash("sha256").update(a.data).digest("hex"));
+  const s = structure(a.data);
+  for (const bad of ["/JS", "/JavaScript", "/URI", "/Launch", "/OpenAction", "/AA", "/EmbeddedFile", "/CreationDate"]) assert.ok(!s.includes(bad), bad);
+  assert.match(s, /\(Synthetic product brief\) Tj/);
+  assert.match(s, /\\200/, "€ is written as its WinAnsi byte");
+  assert.match(s, /\\\(synthetic\\\)/, "parentheses are escaped, never PDF syntax");
+});
+
+test("long text wraps and flows onto more pages", () => {
+  const long = "word ".repeat(400);
+  const r = renderPdf(spec({ sections: Array.from({ length: 8 }, (_, i) => ({ heading: `Part ${i + 1}`, paragraphs: [long] })) }));
+  const s = structure(r.data);
+  const pages = Number(/\/Count (\d+)/.exec(s)![1]);
+  assert.ok(pages >= 4, `pages ${pages}`);
+  for (const m of s.matchAll(/72 ([\d.]+) Td/g)) assert.ok(Number(m[1]) >= 72 - 0.01, "no line below the bottom margin");
+});
+
+test("same checks as Word: only .pdf names, sizes and the harm check refuse", () => {
+  for (const bad of [spec({ filename: "x.docx" }), spec({ filename: "../x.pdf" }), spec({ title: "" }), spec({ sections: [] }), { ...spec(), extra: 1 }]) {
+    assert.throws(() => renderPdf(bad), /Invalid or unsupported/);
+  }
+});
+
+test("which tasks ask for a PDF; mentions of the format don't", () => {
+  for (const t of ["Write the product brief as a PDF", "Product brief (PDF)", "PDF guide for new buyers", "Export it to PDF"]) assert.equal(documentFormat({ title: t }), "pdf", t);
+  assert.equal(documentFormat({ title: "x", labels: ["PDF"] }), "pdf");
+  for (const t of ["Fix the PDF renderer", "Research PDF libraries", "Write tests for pdf output"]) assert.equal(wantsDocument({ title: t }), false, t);
+  assert.equal(documentFormat({ title: "Capability statement as a Word document" }), "docx");
+});
+
+function fakeLinear() {
+  const files = new Map<string, Buffer>();
+  const attached: LinearAttachment[] = [];
+  const types: string[] = [];
+  const ports: LinearFilePorts = {
+    async attachments() { return structuredClone(attached); },
+    async uploadFile(filename, contentType, data) { types.push(contentType); const url = `https://uploads.linear.app/ws/${files.size + 1}/${filename}`; files.set(url, Buffer.from(data)); return url; },
+    async attachFile(_id, url, title, subtitle) { const id = `att-${attached.length + 1}`; attached.push({ id, url, title, subtitle }); return id; },
+    async downloadFile(url, max) { const b = files.get(url); return b && b.length <= max ? Buffer.from(b) : null; },
+  };
+  return { ports, files, attached, types };
+}
+
+test("a PDF task gets its file attached to the Linear task and verified by read-back", async () => {
+  const L = fakeLinear();
+  const cap = linearDocumentCapability({ id: "i1", identifier: "ARN-901", title: "Product brief as a PDF" }, L.ports);
+  const r = await cap.create(spec());
+  assert.deepEqual(L.types, [PDF_MIME]);
+  assert.equal(r.mime, PDF_MIME);
+  assert.match(L.attached[0]!.subtitle!, /^PDF · \d+ bytes · SHA-256 [a-f0-9]{64}$/);
+  assert.equal(await cap.verify(r), true);
+  const again = await cap.create(spec());
+  assert.equal(again.artifactId, r.artifactId, "a retry reuses the same attachment");
+  assert.equal(L.files.size, 1);
+  assert.equal((await cap.retrieve("owner")).receipt.sha256, r.sha256);
+  // Tampered bytes or a wrong format never verify.
+  L.files.set(r.url!, Buffer.from("%PDF-tampered"));
+  assert.equal(await cap.verify(r), false);
+});
+
+test("the file must be the format the task asked for", async () => {
+  const L = fakeLinear();
+  const pdfTask = linearDocumentCapability({ id: "i1", identifier: "ARN-902", title: "Brief (PDF)" }, L.ports);
+  await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.docx" }), /asks for a PDF/);
+  const wordTask = linearDocumentCapability({ id: "i2", identifier: "ARN-903", title: "Brief as a Word document" }, L.ports);
+  await assert.rejects(wordTask.create(spec()), /asks for a Word document/);
+  await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.txt" }), /must end in \.docx or \.pdf/);
+  assert.equal(L.files.size, 0, "nothing uploaded");
+});
