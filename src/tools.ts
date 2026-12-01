@@ -103,7 +103,7 @@ const PROTECTED: RegExp[] = [
   // The guardrails themselves: an agent PR may never rewrite the code that limits agents (tiers, harm rules, budget,
   // Stop everything, claims, provenance, review check, the approval gate and this file), the database schema, or the
   // owner-facing safety docs. Text an AI read can't talk it into loosening them; a person changes these by hand.
-  /^src\/(policy|tools|budget|config|stop-switch|claims|provenance|review-check|identity|orchestrator)\.ts$/i,
+  /^src\/(policy|tools|budget|config|stop-switch|claims|provenance|review-check|identity|orchestrator|memory|goals|roster|chain|briefs)\.ts$/i,
   /^api\/_lib\/(workspace-rules|workspace-actions|workspace-memory|workspace-connectors|workspace-plugins|site-auth)\.js$/i,
   /^api\/workspace\.js$/i,
   /^db(\/|$)/i,
@@ -242,7 +242,13 @@ async function gh(env: ToolEnv, path: string, init: RequestInit = {}): Promise<a
     signal: AbortSignal.timeout(30_000),
   });
   const j: any = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`GitHub ${res.status}: ${j.message ?? "request failed"}`);
+  if (!res.ok) {
+    // Say which call failed and, on a refusal, which app permission GitHub wants (its x-accepted-github-permissions
+    // header), so a 403 tells the owner exactly what to tick instead of leaving everyone guessing.
+    const need = res.headers?.get?.("x-accepted-github-permissions");
+    const where = `${init.method ?? "GET"} ${path.split("?")[0]}`;
+    throw new Error(`GitHub ${res.status}: ${j.message ?? "request failed"} (${where}${need ? `; app permission needed: ${need}` : ""})`);
+  }
   return j;
 }
 
@@ -492,7 +498,7 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
     const r = await env.document.create(input);
     if (!await env.document.verify(r)) throw new Error("Private document bytes not independently confirmed by storage readback");
     env.documentReceipt = r;
-    return JSON.stringify({artifactId:r.artifactId,filename:r.filename,mime:r.mime,bytes:r.bytes,sha256:r.sha256});
+    return JSON.stringify({artifactId:r.artifactId,filename:r.filename,mime:r.mime,bytes:r.bytes,sha256:r.sha256,...(r.url?{url:r.url}:{})});
   },
   async "linear.comment"(input, env) {
     const body = str(input, "body");

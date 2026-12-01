@@ -120,7 +120,9 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
       const nodes = data.issues.nodes.map(n => (results.has(n.id) ? { ...n, comments: { nodes: results.get(n.id) } } : n));
       // The board is the cross-check: a "working" run on a task Linear shows as finished or back in Todo is unknown.
       const linear = new Map(data.issues.nodes.map(n => [n.identifier, n.state?.type]));
-      const activity = activityReport(snapshot, now().getTime(), linear);
+      // Titles name the squadron agent working a task ("[Inspector] ..."), so the map can show it under its lead AI.
+      const titles = new Map(data.issues.nodes.map(n => [n.identifier, n.title]));
+      const activity = activityReport(snapshot, now().getTime(), linear, titles);
       const board=overviewOf(nodes,now().toISOString(),data.issues.pageInfo.hasNextPage);
       const reviews=await reviewBoard(req,env,board.issues,f,()=>now().getTime()).catch(()=>new Map());
       return { status: 200, body: { ...board, issues:board.issues.map(it=>reviews.has(it.id)?{...it,review:reviews.get(it.id)}:it), ...engine, activity } };

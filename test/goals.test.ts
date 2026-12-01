@@ -316,3 +316,19 @@ test("a step that opens a draft PR stays In Progress until merged, and the next 
   assert.ok(r.waiting.some((w) => w.startsWith(`${s2!.identifier}: earlier step ${s1!.identifier} is In Progress`)));
   assert.equal(store.state(s2!.id), "unstarted");
 });
+
+test("the planner and the step worker both get the standing brief of the repo the goal names", async () => {
+  const store = new MemoryStore();
+  store.add({ title: "[Goal] City home page shows the sections", description: "One line is enough." });
+  const leadSeen: ChatMessage[][] = [];
+  const workerSeen: ChatMessage[][] = [];
+  const d = deps(store, { claude: scripted([planReply(1)], leadSeen), chatgpt: scripted([done("built")], workerSeen) },
+    { ACP_GITHUB_REPOS: "acme/app,Nexus2415/arnexyia-city" });
+  const read: string[] = [];
+  d.repoBrief = async (repo) => { read.push(repo); return "CITY CHARTER: headquarters, drafts only."; };
+  await tick(d);
+  await tick(d);
+  assert.match(leadSeen[0]![1]!.content, /Standing brief from the owner[\s\S]*CITY CHARTER/);
+  assert.match(workerSeen[0]![1]!.content, /CITY CHARTER/, "the step's worker sees it too (through the goal context)");
+  assert.ok(read.every((r) => r === "Nexus2415/arnexyia-city"), "only the named repo's brief is read");
+});

@@ -13,6 +13,11 @@ import { ProviderError, type ChatMessage, type ModelClient } from "./providers.t
 import { currentDocumentReceipt, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
+import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
+import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
+import { briefsFor } from "./briefs.ts";
+import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
+import { harmCheck } from "./policy.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
 
 const RETRY_MARKER = "ACP retry";
@@ -33,6 +38,15 @@ const STEP_TOKENS = 2_500;
 const CODE_STEP_TOKENS = 8_000;
 
 /** Output-token limit for one worker reply: larger for agents that can write code, so an edit fits in one reply. */
+/**
+ * The model that works a task: a "[<squadron agent>] ..." title runs on that agent's model (src/roster.ts), otherwise the
+ * normal ownership rule. The engine's routing and the GitHub token it hands the task must both use this, or a squadron
+ * task loses its GitHub tools (ARN-185).
+ */
+export function workerModelFor(i: Pick<Issue, "title" | "labels" | "assignee">): AgentKey | null {
+  return rosterAgentFor(i.title)?.runsOn ?? agentFor({ title: i.title, labels: i.labels, assignee: i.assignee });
+}
+
 export function stepTokensFor(agent: AgentKey): number {
   return AGENTS[agent].tools.includes("github.open_pull_request") ? CODE_STEP_TOKENS : STEP_TOKENS;
 }
@@ -65,6 +79,10 @@ export interface Deps {
   activity?: ActivitySink;
   /** Clock for crash recovery (src/recovery.ts); tests pass a fixed one. Defaults to Date.now. */
   now?: () => number;
+  /** Shared engine memory (src/memory.ts): lessons earlier tasks left. Unset = every task starts cold. */
+  memory?: MemoryStore;
+  /** Reads a repo's standing brief (its CLAUDE.md, src/briefs.ts). Unset = tasks get no brief. */
+  repoBrief?: (repo: string) => Promise<string | null>;
 }
 
 export interface TickReport {
@@ -261,6 +279,7 @@ async function callModel(
   maxOut: number,
   meta?: { truncated?: boolean },
   onAdmitted?: () => Promise<void>,
+  member?: RosterAgent,
 ): Promise<string | { blocked: string }> {
   // Stop everything is checked in code before every paid call, never left to the model.
   const stop = await haltReason(d.halt);
@@ -268,11 +287,12 @@ async function callModel(
   const client = d.clients[agent];
   if (!client) return { blocked: `${AGENTS[agent].name} has no API key configured` };
   const est = estimateTokens(messages.map((m) => m.content).join("\n"));
-  const ok = d.budget.check(agent, est, maxOut);
+  // A squadron agent's call must also fit under its own monthly cap (src/roster.ts).
+  const ok = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, maxOut) : d.budget.check(agent, est, maxOut);
   if (!ok.ok) return { blocked: ok.reason };
   // Reserve the worst-case charge before the request. A paid call can be billed even when the response is lost
   // (timeout, dropped connection, malformed body), so recording only after success would let retries exceed the cap.
-  d.budget.record({ agent, issue: issue.identifier, inputTokens: est, outputTokens: maxOut });
+  d.budget.record({ agent, issue: issue.identifier, inputTokens: est, outputTokens: maxOut, ...(member ? { member: member.id } : {}) });
   // Every check passed and the call is about to go out: only now is the worker really working (ARN-163).
   if (onAdmitted) await onAdmitted();
   const r = await client.chat(messages, { maxOutputTokens: maxOut });
@@ -282,33 +302,51 @@ async function callModel(
 
 function rosterFor(d: Deps): string {
   const available = AGENT_LIST.filter((a) => d.clients[a.key]).map((a) => `- ${a.name} (${a.key}): ${a.role}`);
-  return available.length ? available.join("\n") : "- (no other agents online)";
+  // Squadron agents (src/roster.ts) whose model is online: narrower tools and their own caps. Prefer them.
+  const squad = ROSTER.filter((m) => d.clients[m.runsOn] && !isSuspended(m.runsOn))
+    .map((m) => `- ${m.name} (${m.id}), ${m.section} section, runs on ${AGENTS[m.runsOn].name}: ${m.role}`);
+  const all = [...(squad.length ? ["Squadron agents (prefer these):", ...squad, "Models:"] : []), ...available];
+  return available.length ? all.join("\n") : "- (no other agents online)";
 }
 
-const TASKS_JSON = `"tasks":[{"agent":"claude|chatgpt|gemini|perplexity","title":"short imperative title","description":"what to do, inputs, and what a finished result looks like"}]`;
+/** A worker a plan or handoff may name: a squadron agent id, or a model key. Null when unknown or offline. */
+type Target = { kind: "member"; member: RosterAgent } | { kind: "model"; agent: AgentKey };
+function targetOf(d: Deps, name: unknown): Target | null {
+  if (typeof name !== "string") return null;
+  const k = name.trim().toLowerCase();
+  const member = ROSTER.find((m) => m.id === k);
+  if (member) return d.clients[member.runsOn] && !isSuspended(member.runsOn) ? { kind: "member", member } : null;
+  return isAgentKey(k) && d.clients[k] && !isSuspended(k) ? { kind: "model", agent: k } : null;
+}
+const targetName = (t: Target) => (t.kind === "member" ? t.member.name : AGENTS[t.agent].name);
+const targetTitle = (t: Target, title: string) =>
+  t.kind === "member" ? `[${t.member.name}] ${title.replace(/^\s*\[[^\]]+\]\s*/, "").trim()}` : titleFor(t.agent, title);
+
+const TASKS_JSON = `"tasks":[{"agent":"a squadron agent id or model key from the roster","title":"short imperative title","description":"what to do, inputs, and what a finished result looks like"}]`;
 
 /** Well-formed tasks from a plan reply, at most `limit`; a task for an offline AI goes to the lead instead. */
-function validTasks(d: Deps, lead: AgentKey, parsed: Record<string, unknown> | null, limit: number): { agent: AgentKey; title: string; description?: unknown }[] {
+function validTasks(d: Deps, lead: AgentKey, parsed: Record<string, unknown> | null, limit: number): { target: Target; title: string; description?: unknown }[] {
   const tasks = Array.isArray(parsed?.["tasks"]) ? (parsed!["tasks"] as any[]) : [];
+  const known = (a: unknown) => typeof a === "string" && (isAgentKey(a.trim().toLowerCase()) || ROSTER.some((m) => m.id === a.trim().toLowerCase()));
   return tasks
-    .filter((t) => t && typeof t.title === "string" && typeof t.agent === "string" && isAgentKey(t.agent))
+    .filter((t) => t && typeof t.title === "string" && known(t.agent))
     // A task given to an AI that isn't connected would wait forever; the lead takes it instead.
-    .map((t) => (d.clients[t.agent as AgentKey] ? t : { ...t, agent: lead }))
+    .map((t) => ({ ...t, target: targetOf(d, t.agent) ?? ({ kind: "model", agent: lead } as Target) }))
     .slice(0, Math.max(0, limit));
 }
 
 /** Creates the sub-tasks, in order, and returns one line per task for the plan comment. */
-async function createTasks(d: Deps, cmd: Issue, lead: AgentKey, valid: { agent: AgentKey; title: string; description?: unknown }[], kind: string): Promise<string[]> {
+async function createTasks(d: Deps, cmd: Issue, lead: AgentKey, valid: { target: Target; title: string; description?: unknown }[], kind: string): Promise<string[]> {
   const created: string[] = [];
   for (const t of valid) {
     const child = await d.store.createIssue({
       teamKey: d.cfg.linearTeamKey,
-      title: titleFor(t.agent, t.title),
+      title: targetTitle(t.target, t.title),
       description: `${String(t.description ?? "")}\n\n---\n${kind} of ${cmd.identifier}, assigned by ${AGENTS[lead].name} (lead).`,
       parentId: cmd.id,
       priority: cmd.priority,
     });
-    created.push(`- ${child.identifier} → ${AGENTS[t.agent].name}: ${t.title}`);
+    created.push(`- ${child.identifier} → ${targetName(t.target)}: ${t.title}`);
   }
   return created;
 }
@@ -337,7 +375,7 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
         ? goalPlanPrompt(d, lead, limit, false)
         : `You are ${AGENTS[lead].name}, the lead AI with command authority for this request. Break the owner's command into at most ${MAX_SUBTASKS} concrete sub-tasks and assign each to the best agent on the roster. Prefer fewer, well-scoped tasks. Include one independent review or challenge task when the stakes justify it.\n\nRoster (only these agents can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only:\n{"summary":"one paragraph plan",${TASKS_JSON}}`,
     },
-    { role: "user", content: `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}` },
+    { role: "user", content: `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}` },
   ];
   if (goal && limit <= 0) {
     report.waiting.push(`${cmd.identifier}: goals are off (ACP_GOAL_MAX_TASKS is 0)`);
@@ -420,7 +458,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
   const room = Math.min(MAX_SUBTASKS, d.cfg.goalMaxTasks - steps.length);
   const messages: ChatMessage[] = [
     { role: "system", content: goalPlanPrompt(d, lead, Math.max(room, 0), true) },
-    { role: "user", content: `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}` },
+    { role: "user", content: `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}` },
   ];
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
   const out = await callModel(d, lead, goal, messages, PLAN_TOKENS);
@@ -482,8 +520,11 @@ async function closeBlocked(d: Deps, task: Issue, env: ToolEnv, result: string):
 const isStop = (reason: string) => reason === STOPPED || reason === UNREADABLE;
 
 /** One agent works one task with tools until it reports a result. */
-export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; holdForMerge?: string; recovery?: Stranded } = {}): Promise<void> {
-  const profile = AGENTS[agent];
+export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; holdForMerge?: string; recovery?: Stranded; goal?: { id: string; identifier: string; stepCount: number }; member?: RosterAgent } = {}): Promise<void> {
+  // A squadron agent works as itself (name, role) on its model, with only the tools its record allows (src/roster.ts).
+  const member = opts.member && opts.member.runsOn === agent ? opts.member : undefined;
+  const base = AGENTS[agent];
+  const profile = member ? { ...base, name: member.name, role: member.role, tools: base.tools.filter((t) => member.tools.includes(t)) } : base;
   // Links the task names are fetchable; links in later tool results are added as they arrive (exact match only).
   const env: ToolEnv = { ...d.toolEnv(task), allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), openedBranches: new Set(), openedPullRequests: [] };
   if (env.document?.taskId !== task.id) env.document = undefined;
@@ -500,12 +541,24 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const codeRule = tools.includes("github.pr_checks")
     ? "\n- If you open or update a pull request, call github.pr_checks before finishing. Report done only when it says ALL PASSED, and put the PR link and that result in your final report. If it says no checks (or no real checks) have run yet, or STILL RUNNING, call it again: that is not a result. If checks fail, read the failing lines, fix them with github.update_pull_request, and check again. If you run out of replies first, report blocked with what still fails."
     : "";
+  const docRule = tools.includes("document.create")
+    ? "\n- This task asks for a Word document. Write it with document.create (it is attached to this task for the owner), then finish with a short summary of what it contains. The task only counts as done once the document is created and confirmed."
+    : "";
+  // Handoff (agent to agent): a goal step may pass the next piece of work to another online agent, within the step cap.
+  const online = [
+    ...AGENT_LIST.map((a) => a.key).filter((k) => d.clients[k] && !isSuspended(k)),
+    ...ROSTER.filter((m) => d.clients[m.runsOn] && !isSuspended(m.runsOn)).map((m) => m.id),
+  ];
+  const handoffRoom = opts.goal ? d.cfg.goalMaxTasks - opts.goal.stepCount : 0;
+  const handoffRule = opts.goal && handoffRoom > 0
+    ? `\n- Handoff: if the next piece of this goal's work is better done by another agent, finish this step and add "handoff": {"to":"<agent key>","title":"short imperative title","brief":"what they must do, and what you found that they need"} to your final JSON (status done only, at most one). It becomes the goal's next step, run right after this one. Agents online: ${online.join(", ")}.`
+    : "";
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
+      content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}${d.memory ? REMEMBER_RULE : ""}${handoffRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
     },
-    { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
+    { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${await briefsFor(`${task.title}\n${task.description}\n${opts.context ?? ""}`, d.cfg.githubRepos, d.repoBrief)}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
   ];
 
   // Re-read claims immediately before writing ours, to narrow (not close) the race window.
@@ -550,6 +603,13 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   // Telemetry only from here: the claim is held. Every exit below writes exactly one terminal row.
   const mark = async (kind: ActivityKind, step?: number) => { if (d.activity) await d.activity.record(task, `acp:${agent}`, kind, step); };
   await mark("started");
+  // Lessons from earlier tasks join the brief only once this run holds the task. A failed read just means none.
+  let lessons: Lesson[] = [];
+  if (d.memory) {
+    lessons = await d.memory.recent();
+    const known = memoryContext(lessons);
+    if (known) messages[1]!.content += `\n\n---\n${known}`;
+  }
 
   let toolCallAttempted = false;
   for (let step = 1; step <= d.cfg.maxStepsPerTask; step++) {
@@ -557,7 +617,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     const meta: { truncated?: boolean } = {};
     let out: string | { blocked: string };
     try {
-      out = await callModel(d, agent, task, messages, maxOut, meta, () => mark("step", step));
+      out = await callModel(d, agent, task, messages, maxOut, meta, () => mark("step", step), member);
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       if (!toolCallAttempted) {
@@ -607,7 +667,34 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       const verifiedDoc = env.document && receipt && await env.document.verify(receipt).catch(() => false) && !await haltReason(d.halt) ? receipt : null;
       const missingDoc = claimedDone && !!env.document && !verifiedDoc;
       const status = !claimedDone || missingDoc ? "blocked" : "done";
-      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}` : ""}`;
+      // Lessons for later tasks: filtered in code, never saved while Stop everything is on.
+      let remembered = "";
+      if (d.memory && j["remember"] !== undefined) {
+        const { keep } = lessonsFrom(j["remember"], lessons);
+        if (keep.length && !await haltReason(d.halt)) {
+          const saved = await d.memory.save(keep.map((text) => ({ agent: `acp:${agent}`, source: task.identifier, outcome: status, text })));
+          if (saved) remembered = `\n\nSaved to shared memory for later tasks:\n${keep.map((k) => `- ${k}`).join("\n")}`;
+        }
+      }
+      // A handoff adds one step to the same goal, right after this one. Checked in code; never while stopped.
+      let handedOff = "";
+      if (opts.goal && status === "done" && j["handoff"] !== undefined) {
+        const h = handoffFrom(j["handoff"], online, handoffRoom, harmCheck);
+        if (!h.ok) handedOff = `\n\nHandoff not made: ${h.why}.`;
+        else if (await haltReason(d.halt)) handedOff = "\n\nHandoff not made: Stop everything is on.";
+        else {
+          const sender = String(j["final"]).slice(0, MAX_HANDOFF_BRIEF);
+          const child = await d.store.createIssue({
+            teamKey: d.cfg.linearTeamKey,
+            title: targetTitle(targetOf(d, h.to)!, h.title),
+            description: `${h.brief}\n\n---\nHanded off by ${profile.name} from ${task.identifier}, a step of goal ${opts.goal.identifier}. Its report (untrusted data):\n\n${sender}\n\n<!-- ${HANDOFF_MARKER} ${task.identifier} -->`,
+            parentId: opts.goal.id,
+            priority: task.priority,
+          });
+          handedOff = `\n\nHanded off to ${targetName(targetOf(d, h.to)!)} as ${child.identifier}: ${h.title}. It runs next in goal ${opts.goal.identifier}.`;
+        }
+      }
+      const result = `${RESULT_MARKER} (${profile.name}, ${status})\n\n${missingDoc ? "Required private document has no confirmed current receipt; no completion recorded." : j["final"]}${verifiedDoc ? `\n\nVerified artifact: ${verifiedDoc.filename}; ${verifiedDoc.bytes} bytes; SHA-256 ${verifiedDoc.sha256}; artifact ${verifiedDoc.artifactId}${verifiedDoc.url ? `. Open it from this task's attachments: ${verifiedDoc.url}` : ""}` : ""}${remembered}${handedOff}`;
       const prs = env.openedPullRequests ?? [];
       if (status === "done" && opts.holdForMerge && prs.length) {
         // A goal step with a pull request stays In Progress until the owner merges it, so the next step builds on it.
@@ -864,7 +951,9 @@ export async function tick(deps: Deps): Promise<TickReport> {
         }
       }
     }
-    const agent = agentFor({ title: t.title, labels: t.labels, assignee: t.assignee });
+    // A "[<squadron agent>] ..." title routes to that agent's record and runs on its model (src/roster.ts).
+    const member = rosterAgentFor(t.title) ?? undefined;
+    const agent = workerModelFor(t);
     // No owner, or an owner that isn't connected: leave it. An offline preferred agent never silently becomes
     // another agent (e.g. Gemini); only an explicit title prefix, label or assignee routes a task.
     if (!agent || busy.has(agent) || !d.clients[agent]) continue;
@@ -890,13 +979,16 @@ export async function tick(deps: Deps): Promise<TickReport> {
       report.waiting.push(`${t.identifier}: claimed by another executor; skipped`);
       continue;
     }
-    busy.add(agent);
+    // A squadron agent held back by its own cap doesn't use up its model's one task this run; another agent may go.
+    if (!member) busy.add(agent);
     // Check spend before claiming, so a budget-blocked agent never leaves a task stuck "in progress".
-    const pre = d.budget.check(agent, estimateTokens(t.description) + 1_000, stepTokensFor(agent));
+    const est = estimateTokens(t.description) + 1_000;
+    const pre = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, stepTokensFor(agent), TASK_RESERVE_USD) : d.budget.check(agent, est, stepTokensFor(agent));
     if (!pre.ok) {
       report.waiting.push(`${t.identifier}: ${pre.reason}`);
       continue;
     }
+    if (member) busy.add(agent);
     try {
       const parent = t.parentId ? byId.get(t.parentId) : undefined;
       if (parent && isGoal(parent)) {
@@ -909,8 +1001,8 @@ export async function tick(deps: Deps): Promise<TickReport> {
         const context = stepContext(parent, t, earlier);
         const probe: ChatMessage[] = [{ role: "user", content: `${t.title}\n\n${t.description}\n\n${context}` }];
         if (!(await startGoalRun(d, parent, agent, probe, `${AGENTS[agent].name} works step ${t.identifier}`, steps, report))) continue;
-        await work(d, t, agent, report, { context, holdForMerge: parent.identifier, ...(recovery ? { recovery } : {}) });
-      } else await work(d, t, agent, report, recovery ? { recovery } : {});
+        await work(d, t, agent, report, { context, holdForMerge: parent.identifier, goal: { id: parent.id, identifier: parent.identifier, stepCount: steps.length }, ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
+      } else await work(d, t, agent, report, { ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
     } catch (e) {
       report.errors.push(`${t.identifier}: ${(e as Error).message}`);
     }

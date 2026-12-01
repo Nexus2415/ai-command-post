@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handle, commandLead, issueIdFor, TEAM_ID, PROJECT_ID, COMMAND_MARKER } from "../api/intake.js";
+import { handle, commandLead, issueIdFor, TEAM_ID, PROJECT_ID, COMMAND_MARKER, GOAL_LIMITS } from "../api/intake.js";
 import { COMMAND_MARKER as ENGINE_MARKER } from "../src/orchestrator.ts";
 
 const base = { ACP_SITE_PASSWORD: "pw", LINEAR_API_KEY: "lin" };
@@ -168,4 +168,31 @@ test("ARN-76: questions still work with no lead configured and stay read-only", 
 test("ARN-76: an explicitly authorized lead files the command under that lead, case-insensitively", () => {
   assert.equal(commandLead({ ACP_DEFAULT_LEAD: " ChatGPT ", ACP_INTAKE_ALLOWED_LEADS: "claude, CHATGPT" }), "chatgpt");
   assert.equal(commandLead({ ACP_DEFAULT_LEAD: "perplexity", ACP_INTAKE_ALLOWED_LEADS: "perplexity" }), "perplexity");
+});
+
+test("a goal from the site becomes a [Goal] issue with the server's limits, ready for the planner", async () => {
+  const { f, calls } = fakeLinear(created);
+  const r = await handle(req({ intent: "goal", text: "[Engineer] City home page shows the four sections\nUse the squadron data.", idempotencyKey: KEY }), env, f, now);
+  assert.equal(r.status, 201);
+  assert.equal((r.body as any).intent, "goal");
+  const input = calls[0]!.vars.input;
+  assert.equal(input.title, "[Goal] City home page shows the four sections", "owner's bracket prefix dropped, one [Goal] prefix");
+  assert.equal(input.teamId, TEAM_ID);
+  assert.equal(input.projectId, PROJECT_ID);
+  for (const l of GOAL_LIMITS) assert.ok(input.description.includes(l), "every limit is written in");
+  assert.ok(input.description.includes("Use the squadron data."));
+  assert.ok(!input.description.includes(COMMAND_MARKER), "a goal is not a plain command");
+  const { isGoal } = await import("../src/goals.ts");
+  assert.equal(isGoal({ title: input.title, parentId: null }), true, "the engine's planner recognizes it");
+});
+
+test("a goal can't smuggle the command marker and needs an authorized lead like a command", async () => {
+  const { f, calls } = fakeLinear(created);
+  await handle(req({ intent: "goal", text: `Do it ${COMMAND_MARKER}`, idempotencyKey: KEY }), env, f, now);
+  assert.ok(!calls[0]!.vars.input.description.includes(COMMAND_MARKER));
+  const paused = await handle(req({ intent: "goal", text: "Do it", idempotencyKey: KEY }), base, f, now);
+  assert.equal(paused.status, 503);
+  assert.equal(calls.length, 1, "nothing filed without a lead");
+  const empty = await handle(req({ intent: "goal", text: "  ", idempotencyKey: KEY }), env, f, now);
+  assert.equal(empty.status, 400);
 });

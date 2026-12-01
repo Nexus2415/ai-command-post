@@ -40,7 +40,9 @@ export function renderDocx(input:unknown):{filename:string;mime:typeof DOCX_MIME
   return {filename:x["filename"],mime:DOCX_MIME,data,sha256:digest(data)};
 }
 export type DocumentGrant = {artifactId:string;taskId:string;projectId:string;threadId:string;principal:string;runId:string;expiresAt:number;syntheticOnly:true;maxBudgetMicros:0};
-export type DocumentReceipt = {artifactId:string;taskId:string;projectId:string;threadId:string;filename:string;mime:typeof DOCX_MIME;bytes:number;sha256:string};
+export type DocumentReceipt = {artifactId:string;taskId:string;projectId:string;threadId:string;filename:string;mime:typeof DOCX_MIME;bytes:number;sha256:string;
+  /** Where the owner opens it, when the storage has an address (Linear attachments). Not part of the identity match. */
+  url?:string};
 export type DocumentRow = {receipt:DocumentReceipt;data:Buffer};
 export interface DocumentPorts {
   mode:"synthetic";

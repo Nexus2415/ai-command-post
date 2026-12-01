@@ -3,7 +3,7 @@ import {test} from "node:test";
 import {readReviewCard as sourceReader,type ReviewBinding} from "../src/review-read.ts";
 // @ts-ignore plain JS Vercel runtime
 import {readReviewCard as runtimeReader} from "../api/_lib/review-runtime.js";
-const readReviewCard: typeof sourceReader = runtimeReader;
+const readReviewCard: typeof sourceReader = runtimeReader as typeof sourceReader;
 const sha="a".repeat(40),base="b".repeat(40),repo="Nexus2415/ai-command-post";
 const binding:ReviewBinding={taskId:"ARN-900",repo,pr:1,implementer:"claude",assigned:"codex",ownerHeld:false};
 const clock=()=>Date.parse("2026-11-29T15:00:00Z");
