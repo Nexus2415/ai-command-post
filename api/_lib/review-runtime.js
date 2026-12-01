@@ -1,5 +1,6 @@
 // ARN-176: plain JavaScript server runtime mirror of review-check, review-lifecycle and review-read.
 // Keep behavior aligned with source; no dispatch or mutations.
+export const sameReviewFamily = (a,b) => a === b || (["chatgpt","codex"].includes(a) && ["chatgpt","codex"].includes(b));
 export function independentReview(pr, logins) {
   const notes = [];
   const author = logins.get(pr.author.toLowerCase());
@@ -8,7 +9,7 @@ export function independentReview(pr, logins) {
   for (const r of pr.reviews) {
     const ai = logins.get(r.login.toLowerCase());
     if (!ai) { notes.push(`${r.login}: not an AI app identity, so not an independent AI review`); continue; }
-    if (ai === author) { notes.push(`${r.login}: the PR's own author`); continue; }
+    if (sameReviewFamily(ai, author)) { notes.push(`${r.login}: the PR's own author`); continue; }
     if (r.commitId !== pr.headSha) { notes.push(`${r.login}: reviewed an older commit`); continue; }
     if (r.state !== "APPROVED" && r.state !== "CHANGES_REQUESTED") continue;
     const at = Date.parse(r.submittedAt);
@@ -62,7 +63,7 @@ export const requestKey = (repo, pr, headSha, reviewer) => `acp-review:${repo}#$
 /** Deterministic: never the implementer, least load first, then the order of `eligible`. */
 export function chooseReviewer(implementer, eligible, load = {}) {
   if (!implementer || !ACTIVE.has(implementer)) return undefined;
-  const pool = [...new Set(eligible)].map((id, i) => ({ id, i })).filter((e) => ACTIVE.has(e.id) && e.id !== implementer);
+  const pool = [...new Set(eligible)].map((id, i) => ({ id, i })).filter((e) => ACTIVE.has(e.id) && !sameReviewFamily(e.id, implementer));
   pool.sort((a, b) => (load[a.id] ?? 0) - (load[b.id] ?? 0) || a.i - b.i);
   return pool[0]?.id;
 }
@@ -77,12 +78,12 @@ export function projectCard(c, logins, eligible) {
   if (c.closed) return out("blocked_unknown", "PR is closed or merged; not an active review");
   if (!c.complete || !safeBinding(c) || !Number.isSafeInteger(c.nowMs) || c.nowMs<=0) return out("blocked_unknown", "Incomplete or invalid read; state unknown", "unknown");
   if (!c.implementer || !ACTIVE.has(c.implementer)) return out("blocked_unknown", "Implementer not bound to this task/PR; independence cannot be established", "unknown");
-  if (c.assigned === c.implementer) return out("blocked_unknown", "Assigned reviewer is the implementer (self-review refused)");
+  if (c.assigned && sameReviewFamily(c.assigned, c.implementer)) return out("blocked_unknown", "Assigned reviewer is the implementer (self-review refused)");
   if (c.assigned && (!ACTIVE.has(c.assigned) || !eligible.includes(c.assigned))) return out("blocked_unknown", `Assigned reviewer ${c.assigned} is not eligible`);
-  const distinctLogins = new Map([...logins].filter(([,a]) => ACTIVE.has(a) && a!==c.implementer && eligible.includes(a)));
+  const distinctLogins = new Map([...logins].filter(([,a]) => ACTIVE.has(a) && !sameReviewFamily(a,c.implementer) && eligible.includes(a)));
   const v = independentReview({ author:"unbound-implementer", headSha: c.headSha, reviews: c.reviews.filter(r=>Number.isFinite(Date.parse(r.submittedAt)) && Date.parse(r.submittedAt)<=c.nowMs) }, distinctLogins);
   const ciOk = c.ci.headSha === c.headSha;
-  const codex = c.implementer!=="codex" && eligible.includes("codex") ? codexState(c) : null;
+  const codex = !sameReviewFamily(c.implementer,"codex") && eligible.includes("codex") ? codexState(c) : null;
   if (codex==="changes_requested") return out("changes_requested","Codex reported findings on this exact head; route to "+c.implementer,"github_review","codex");
   if (v.status === "changes_requested") return out("changes_requested", `${v.by} requested changes on this head; route to ${c.implementer}`, "github_review", v.by ?? null);
   if (v.status === "approved" || codex==="approved") {
@@ -93,7 +94,7 @@ export function projectCard(c, logins, eligible) {
     if (c.ci.status === "failure") return ev("rework", "Approved, but CI failed on this head");
     return ev("queued", "Approved; waiting for CI on this exact head");
   }
-  const staleChanges = c.reviews.some((r) => r.state === "CHANGES_REQUESTED" && r.commitId !== c.headSha && logins.has(r.login.toLowerCase()) && logins.get(r.login.toLowerCase()) !== c.implementer);
+  const staleChanges = c.reviews.some((r) => r.state === "CHANGES_REQUESTED" && r.commitId !== c.headSha && logins.has(r.login.toLowerCase()) && !sameReviewFamily(logins.get(r.login.toLowerCase()),c.implementer));
   if (staleChanges && !(ciOk && c.ci.status === "success")) return out("rework", "Changes were requested on an older head; new head not yet validated");
   if (!ciOk || c.ci.status==="unknown") return out("blocked_unknown","Exact-head validation unavailable","unknown");
   if (c.ci.status==="failure") return out("rework","Validation failed on this head");
