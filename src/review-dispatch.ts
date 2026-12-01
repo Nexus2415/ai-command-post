@@ -22,14 +22,16 @@ export async function dispatchReviews(cards:readonly Card[], eligible:readonly s
     const {taskId,repo,pr,headSha}=x.card;
     if(!["Nexus2415/ai-command-post","Nexus2415/opsdesk-harmony"].includes(repo)) continue;
     const intent={taskId,repo,pr,headSha,key:x.key,reviewer:x.reviewer};
-    if(!await authorize(intent)) continue;
-    if(!await store.reserve(intent)) continue;
+    try {
+      if(await authorize(intent)!==true) continue;
+      if(await store.reserve(intent)!==true) continue;
+    } catch { results.push({key:intent.key,state:"unknown"}); continue; }
     let state:"sent"|"unknown"|"held"="unknown";
     try {
-      if(!await authorize(intent)) state="held";
+      if(await authorize(intent)!==true) state="held";
       else state=await transport.send(intent)==="sent"?"sent":"unknown";
     } catch { state="unknown"; }
-    await store.finish(intent.key,state);
+    try { await store.finish(intent.key,state); } catch { state="unknown"; }
     results.push({key:intent.key,state});
   }
   return results;
