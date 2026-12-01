@@ -8,6 +8,7 @@
   const TAB_LABEL = { done: "Done", active: "In progress", queued: "Queued", blocked: "Blocked", review: "Review", canceled: "Canceled" };
   const AGENT_NAME = { chatgpt: "ChatGPT", claude: "Claude", codex: "Codex", gemini: "Gemini", perplexity: "Perplexity" };
   const ID_RE = /^ARN-[1-9]\d{0,8}$/;
+  const GOAL_EXPLANATION = "Goal · write the outcome you want. The squadron plans it in at most 3 small steps and works them one at a time, as draft pull requests only. Spend caps and the Stop button still apply; merging stays with you.";
   const QUESTION_EXPLANATION = "Submitting a question creates a Linear issue for an answer. It does not authorize agents to execute tools or change existing work.";
 
   // ---- pure helpers (unit-tested in test/console-ui.test.ts) ----
@@ -77,7 +78,7 @@
   function intakeBody(intent, text) {
     const t = String(text || "").trim();
     if (!t) throw new Error("Write something first.");
-    if (intent !== "command" && intent !== "question") throw new Error("Pick Command or Question.");
+    if (intent !== "command" && intent !== "question" && intent !== "goal") throw new Error("Pick Command, Goal or Question.");
     return { intent, text: t };
   }
   function errorMessage(status, body, what) {
@@ -354,8 +355,10 @@
     document.querySelectorAll("#cIntent button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.intent === k)));
     $("cIntentNote").textContent = k === "question"
       ? QUESTION_EXPLANATION
-      : "Command · filed in Linear as a new command. The engine works it on a later run only while the engine is switched on; this page can't confirm that.";
-    $("cSend").textContent = k === "question" ? "Ask question" : "Send command";
+      : k === "goal"
+        ? GOAL_EXPLANATION
+        : "Command · filed in Linear as a new command. The engine works it on a later run only while the engine is switched on; this page can't confirm that.";
+    $("cSend").textContent = k === "question" ? "Ask question" : k === "goal" ? "Start goal" : "Send command";
   }
   async function send() {
     if (busy) return;
@@ -373,7 +376,7 @@
       }
       const ref = j.identifier;
       pendingKey = null;
-      setMsg($("cSendMsg"), (intent === "question" ? "Question received" : "Command received") + (ref ? " as " + ref : "") + (j && j.duplicate ? " (already filed earlier)" : "") + "." +
+      setMsg($("cSendMsg"), (intent === "question" ? "Question received" : intent === "goal" ? "Goal received" : "Command received") + (ref ? " as " + ref : "") + (j && j.duplicate ? " (already filed earlier)" : "") + "." +
         (intent === "question" ? "" : " Issue created; AI execution not verified yet."), "ok");
       if (api.isIssueId(ref)) {
         const b = el("button", "link", "Check status of " + ref); b.type = "button"; b.onclick = () => openThread(ref);

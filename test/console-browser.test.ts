@@ -57,7 +57,7 @@ test('ARN-77 real console DOM: outage, stale refresh, thread recovery and malfor
     check($('cDetailTitle').textContent.includes('Recovered thread'), 'thread recovery');
     outage = false; $('cRefresh').click(); await flush();
     check(!$('cUpdated').textContent.includes('stale') && $('cOverviewMsg').hidden, 'overview recovery clears stale warning');
-    for (const intent of ['command', 'question']) {
+    for (const intent of ['command', 'goal', 'question']) {
       document.querySelector<HTMLButtonElement>('[data-intent="' + intent + '"]')!.click();
       $('cText').value = 'synthetic ' + intent;
       const start = keys.length;
