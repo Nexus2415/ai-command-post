@@ -21,6 +21,8 @@ export interface Issue {
   labels: string[];
   assignee: string | null;
   parentId: string | null;
+  /** The Linear project, when read; new review and fix tasks join their source task's project. */
+  projectId?: string | null;
   childIds: string[];
   /**
    * Set when Linear's sub-task list for this issue wasn't provably complete (no page signal, more pages, or an
@@ -37,7 +39,7 @@ export interface TaskStore {
   getComments(issueId: string): Promise<{ body: string; createdAt: string }[]>;
   /** Fresh labels for one issue; used for the final claim check. Optional so simple stores can skip it. */
   getLabels?(issueId: string): Promise<string[]>;
-  createIssue(input: { teamKey: string; title: string; description: string; parentId?: string; priority?: number }): Promise<Issue>;
+  createIssue(input: { teamKey: string; title: string; description: string; parentId?: string; projectId?: string; priority?: number }): Promise<Issue>;
   comment(issueId: string, body: string): Promise<void>;
   setState(issueId: string, teamKey: string, type: StateType): Promise<void>;
   /** Replaces the engine status document the dashboard reads. Optional so simple stores can skip it. */
@@ -63,6 +65,7 @@ const ISSUE_FIELDS = `
   labels { nodes { name } }
   assignee { name }
   parent { id }
+  project { id }
   children(first:250) { nodes { id } pageInfo { hasNextPage } }
 `;
 
@@ -95,6 +98,7 @@ function toIssue(n: any): Issue {
     labels: (n.labels?.nodes ?? []).map((l: any) => l.name),
     assignee: n.assignee?.name ?? null,
     parentId: n.parent?.id ?? null,
+    projectId: typeof n.project?.id === "string" ? n.project.id : null,
     childIds: unique,
     ...(complete ? {} : { childrenIncomplete: true as const }),
     createdAt: n.createdAt,
@@ -247,7 +251,7 @@ export class LinearStore implements TaskStore, LinearFilePorts {
     throw new Error(`issue ${issueId} has more comments than ACP will page through; refusing to guess the earliest claim`);
   }
 
-  async createIssue(input: { teamKey: string; title: string; description: string; parentId?: string; priority?: number }) {
+  async createIssue(input: { teamKey: string; title: string; description: string; parentId?: string; projectId?: string; priority?: number }) {
     const t = await this.team(input.teamKey);
     const d = await this.gql(
       `mutation($input:IssueCreateInput!){ issueCreate(input:$input){ success issue { ${ISSUE_FIELDS} } } }`,
@@ -257,6 +261,7 @@ export class LinearStore implements TaskStore, LinearFilePorts {
           title: input.title,
           description: input.description,
           ...(input.parentId ? { parentId: input.parentId } : {}),
+          ...(input.projectId ? { projectId: input.projectId } : {}),
           ...(input.priority !== undefined ? { priority: input.priority } : {}),
         },
       },
@@ -425,7 +430,7 @@ export class DryRunStore implements TaskStore {
   getComments(issueId: string) {
     return this.inner.getComments(issueId);
   }
-  async createIssue(input: { teamKey: string; title: string; description: string; parentId?: string; priority?: number }): Promise<Issue> {
+  async createIssue(input: { teamKey: string; title: string; description: string; parentId?: string; projectId?: string; priority?: number }): Promise<Issue> {
     this.n += 1;
     this.log.push(`would create issue "${input.title}"${input.parentId ? ` under ${input.parentId}` : ""}`);
     return {

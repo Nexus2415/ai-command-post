@@ -3,7 +3,7 @@ import { lifecycleOf } from "./_lib/command-lifecycle.js";
 import { engineStatusRead } from "./_lib/engine-status.js";
 import { activityReport, readSnapshot } from "./_lib/worker-activity.js";
 import { hasSitePassword, isCrossSite } from "./_lib/site-auth.js";
-import { reviewBoard } from "./_lib/review-board.js";
+import { reviewStatuses } from "./_lib/review-status.js";
 
 const LINEAR = "https://api.linear.app/graphql";
 const FIELDS = `id identifier title url priority updatedAt completedAt
@@ -123,9 +123,11 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
       // Titles name the squadron agent working a task ("[Inspector] ..."), so the map can show it under its lead AI.
       const titles = new Map(data.issues.nodes.map(n => [n.identifier, n.title]));
       const activity = activityReport(snapshot, now().getTime(), linear, titles);
-      const board=overviewOf(nodes,now().toISOString(),data.issues.pageInfo.hasNextPage);
-      const reviews=await reviewBoard(req,env,board.issues,f,()=>now().getTime()).catch(()=>new Map());
-      return { status: 200, body: { ...board, issues:board.issues.map(it=>reviews.has(it.id)?{...it,review:reviews.get(it.id)}:it), ...engine, activity } };
+      const board = overviewOf(nodes, now().toISOString(), data.issues.pageInfo.hasNextPage);
+      // ARN-176: where each task's pull request is in the review loop, read from the same snapshot.
+      const reviews = reviewStatuses(board.issues);
+      const issues = board.issues.map(it => (reviews.has(it.id) ? { ...it, review: reviews.get(it.id) } : it));
+      return { status: 200, body: { ...board, issues, ...engine, activity } };
     }
     const data = await gql(env, f, THREAD, { identifier: body.identifier });
     if (!data.issue || !inScope(data.issue)) return error(404, "Issue not found in this operation.");

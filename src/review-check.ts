@@ -16,7 +16,6 @@
 //
 // This is the "verified review receipt" the planner work (opsdesk ARN-142/143) said it needed.
 import type { AgentKey } from "./config.ts";
-import { independentReview as runtimeIndependentReview } from "../api/_lib/review-runtime.js";
 import { appSettingFor, appSlug } from "./identity.ts";
 
 type Fetch = typeof fetch;
@@ -50,7 +49,26 @@ export function appLogins(env: Record<string, string | undefined>, agents: reado
 }
 
 export function independentReview(pr: PullFacts, logins: Map<string, AgentKey>): ReviewVerdict {
-  return runtimeIndependentReview(pr,logins) as ReviewVerdict;
+  const notes: string[] = [];
+  const author = logins.get(pr.author.toLowerCase());
+  if (!author) notes.push(`PR opened by ${pr.author}, not an AI app, so which AI wrote it is unknown and any AI app's review counts`);
+  const latest = new Map<AgentKey, { state: string; at: number }>();
+  for (const r of pr.reviews) {
+    const ai = logins.get(r.login.toLowerCase());
+    if (!ai) { notes.push(`${r.login}: not an AI app identity, so not an independent AI review`); continue; }
+    if (ai === author) { notes.push(`${r.login}: the PR's own author`); continue; }
+    if (r.commitId !== pr.headSha) { notes.push(`${r.login}: reviewed an older commit`); continue; }
+    if (r.state !== "APPROVED" && r.state !== "CHANGES_REQUESTED") continue;
+    const at = Date.parse(r.submittedAt);
+    const prev = latest.get(ai);
+    if (!prev || (!Number.isNaN(at) && at >= prev.at)) latest.set(ai, { state: r.state, at: Number.isNaN(at) ? 0 : at });
+  }
+  // Any standing request for changes outweighs an approval from another AI.
+  const blocking = [...latest].find(([, v]) => v.state === "CHANGES_REQUESTED");
+  if (blocking) return { status: "changes_requested", by: blocking[0], notes };
+  const ok = [...latest].find(([, v]) => v.state === "APPROVED");
+  if (ok) return { status: "approved", by: ok[0], notes };
+  return { status: "missing", notes };
 }
 
 /**
