@@ -2,7 +2,7 @@
 // No configuration is installed by this change. Missing/invalid binding or token never infers a reviewer.
 // A durable authenticated assignment registry and request ledger remain separate prerequisites for dispatch.
 import { readSession } from "./site-auth.js";
-import { readReviewCard } from "../../src/review-read.ts";
+import { readReviewCard } from "./review-runtime.js";
 const agents=new Set(["claude","chatgpt","codex","perplexity"]);
 const repositories=new Set(["Nexus2415/ai-command-post","Nexus2415/opsdesk-harmony"]);
 const states=new Set(["unassigned","queued","verified_reviewing","changes_requested","rework","ready_for_owner_merge","owner_held","blocked_unknown"]);
