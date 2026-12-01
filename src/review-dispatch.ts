@@ -1,6 +1,6 @@
 // Source-only dispatch contract. No live transport or store is registered.
 import { planRequests, type Card } from "./review-lifecycle.ts";
-export interface DispatchIntent { key:string; taskId:string; repo:string; pr:number; headSha:string; reviewer:string }
+export interface DispatchIntent { readonly key:string; readonly taskId:string; readonly repo:string; readonly pr:number; readonly headSha:string; readonly reviewer:string }
 export interface ReviewDispatchStore {
   // Atomic unique constraint on repo/pr/head, across reviewers and processes.
   reserve(intent:DispatchIntent):Promise<boolean>;
@@ -21,7 +21,7 @@ export async function dispatchReviews(cards:readonly Card[], eligible:readonly s
   for(const x of intents){
     const {taskId,repo,pr,headSha}=x.card;
     if(!["Nexus2415/ai-command-post","Nexus2415/opsdesk-harmony"].includes(repo)) continue;
-    const intent={taskId,repo,pr,headSha,key:x.key,reviewer:x.reviewer};
+    const intent=Object.freeze({taskId,repo,pr,headSha,key:x.key,reviewer:x.reviewer});
     try {
       if(await authorize(intent)!==true) continue;
       if(await store.reserve(intent)!==true) continue;
