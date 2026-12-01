@@ -16,9 +16,9 @@ import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
 import { briefsFor } from "./briefs.ts";
-import { documentFormat } from "./document-linear.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
+import { documentFormat } from "./document-linear.ts";
 import { followUp, linkFor, titleLink, type ReviewLink } from "./review-loop.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
 
