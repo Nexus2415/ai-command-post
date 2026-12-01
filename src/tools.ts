@@ -45,8 +45,22 @@ export interface ToolEnv {
    * is left In Progress instead of Canceled, because Linear's GitHub link closes a canceled task's pull request.
    */
   openedPullRequests?: string[];
+  /**
+   * The Linear identifier of the task being worked (e.g. ARN-201). A pull request this task opens always names it in
+   * its title, because that is how Linear's GitHub link ties the PR to the task and marks it Done when the owner merges.
+   * Without it, a goal step held for its merge stayed In Progress after the merge and the goal stalled until a person
+   * marked it Done by hand.
+   */
+  taskIdentifier?: string;
   /** Waits between check polls; tests pass a fake so nothing sleeps. */
   sleep?: (ms: number) => Promise<void>;
+}
+
+/** The pull request title, led by the task's identifier unless it already names it (so Linear links the PR to the task). */
+export function prTitle(title: string, identifier: string | undefined): string {
+  if (!identifier || !/^[A-Z][A-Z0-9]{0,9}-\d{1,7}$/.test(identifier)) return title;
+  if (new RegExp(`(^|[^A-Za-z0-9-])${identifier}(?![0-9])`, "i").test(title)) return title;
+  return `${identifier}: ${title}`.slice(0, MAX_TITLE_CHARS);
 }
 
 /** Every http(s) link in a text, trailing punctuation removed. */
@@ -380,7 +394,7 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
   },
   async "github.open_pull_request"(input, env) {
     const repo = str(input, "repo");
-    const title = str(input, "title");
+    const title = prTitle(str(input, "title"), env.taskIdentifier);
     const body = typeof input["body"] === "string" ? input["body"] : "";
     if (title.length > MAX_TITLE_CHARS || /[\r\n]/.test(title)) throw new Error(`"title" must be one line of at most ${MAX_TITLE_CHARS} characters`);
     if (body.length > MAX_BODY_CHARS) throw new Error(`"body" may be at most ${MAX_BODY_CHARS} characters`);

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decide } from "../src/policy.ts";
 import { AGENTS } from "../src/agents.ts";
-import { CHECK_WAIT_MS, failureExcerpt, runTool, type ToolEnv } from "../src/tools.ts";
+import { CHECK_WAIT_MS, failureExcerpt, MAX_TITLE_CHARS, prTitle, runTool, type ToolEnv } from "../src/tools.ts";
 
 const REPO = "acme/app";
 const SHA = "a".repeat(40);
@@ -162,4 +162,21 @@ test("a refused GitHub call names the call and the app permission GitHub says it
   };
   const out = await runTool({ tool: "github.pr_checks", input: { repo: REPO, pr: 7 } }, TOOLS, env);
   assert.match(JSON.stringify(out), /GitHub 403: Resource not accessible by integration \(GET \/repos\/acme\/app\/commits\/a+\/check-runs; app permission needed: checks=read\)/);
+});
+
+test("a pull request's title always names its task, so merging it marks the task Done in Linear", async () => {
+  const r = rig();
+  r.env.taskIdentifier = "ARN-201";
+  assert.equal((await r.run("github.open_pull_request", { title: "Add the roster page", branch: "acp/roster", files: [{ path: "a.md", content: "x" }] })).ok, true);
+  const pr = r.calls.find((c) => c.method === "POST" && /\/pulls$/.test(c.path));
+  assert.equal(pr?.body.title, "ARN-201: Add the roster page");
+});
+
+test("prTitle leaves a title that already names the task, and caps the length", () => {
+  assert.equal(prTitle("ARN-201: Add tests", "ARN-201"), "ARN-201: Add tests");
+  assert.equal(prTitle("Add tests (arn-201)", "ARN-201"), "Add tests (arn-201)");
+  assert.equal(prTitle("Fix ARN-2011 follow-up", "ARN-201"), "ARN-201: Fix ARN-2011 follow-up", "a longer number is a different task");
+  assert.equal(prTitle("Add tests", undefined), "Add tests");
+  assert.equal(prTitle("Add tests", "not an id"), "Add tests");
+  assert.equal(prTitle("x".repeat(MAX_TITLE_CHARS), "ARN-201").length, MAX_TITLE_CHARS);
 });
