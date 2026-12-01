@@ -3,7 +3,7 @@ import {test} from "node:test";
 import {reviewBrokerStore} from "../src/review-broker.ts";
 import type {AdmissionBroker} from "../src/manager.ts";
 import type {DispatchIntent} from "../src/review-dispatch.ts";
-const intent:DispatchIntent={taskId:"ARN-900",repo:"Nexus2415/ai-command-post",pr:1,headSha:"a".repeat(40),reviewer:"codex",key:"synthetic"};
+const intent:DispatchIntent={taskId:"ARN-900",repo:"Nexus2415/ai-command-post",pr:1,headSha:"a".repeat(40),reviewer:"claude",key:"acp-review:Nexus2415/ai-command-post#1@"+"a".repeat(40)+":claude"};
 const scope={tenantId:"synthetic",zeroTariffId:"synthetic-zero"};
 function fixture(mode:"ok"|"refused"|"stale"="ok"){
  let created=false,marks=0,unknown=0;
@@ -22,11 +22,17 @@ test("broker refusal and stale fence prevent dispatch",async()=>{
 test("new adapter instance cannot reserve the same head again",async()=>{
  const {broker,counts}=fixture();const first=reviewBrokerStore(broker,scope);
  assert.equal(await first.reserve(intent),true);
- assert.equal(await reviewBrokerStore(broker,scope).reserve({...intent,reviewer:"perplexity",key:"other"}),false);
+ assert.equal(await reviewBrokerStore(broker,scope).reserve({...intent,reviewer:"perplexity",key:intent.key.replace(/:claude$/,":perplexity")}),false);
  await first.finish(intent.key,"sent");assert.deepEqual(counts(),{marks:1,unknown:1});
 });
 test("missing scope and suspended reviewer refuse before broker",async()=>{
  const {broker,counts}=fixture();assert.equal(await reviewBrokerStore(broker,{...scope,tenantId:""}).reserve(intent),false);
  assert.equal(await reviewBrokerStore(broker,scope).reserve({...intent,reviewer:"gemini"}),false);
+ assert.deepEqual(counts(),{marks:0,unknown:0});
+});
+
+test("invalid broker bindings refuse without marking dispatch",async()=>{
+ const {broker,counts}=fixture();const store=reviewBrokerStore(broker,scope);
+ for(const patch of [{repo:"outside/repo"},{taskId:"invalid"},{pr:0},{headSha:"short"},{key:"forged"},{reviewer:"codex"},{reviewer:"gemini"}]) assert.equal(await store.reserve({...intent,...patch}),false);
  assert.deepEqual(counts(),{marks:0,unknown:0});
 });
