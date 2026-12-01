@@ -15,6 +15,8 @@ export function statusContent(s) {
     `- Mode: ${s.dryRun ? "dry run" : "live writes"}`,
     `- Spend ${b.month}: $${b.spentUsd.toFixed(4)} of $${b.capUsd.toFixed(2)} cap (${b.calls} calls)`,
     ...(b.ledgerProblem ? [`- Paid calls blocked: ${b.ledgerProblem}`] : []),
+    ...(typeof b.reportedUsd === "number" ? [`- Provider-reported cost: $${b.reportedUsd.toFixed(4)} (${b.unreportedCalls} calls without a report, kept at worst case); counting at reported cost is ${b.settleActual ? "on" : "off"}`] : []),
+    `- Monthly cap is the owner's setting ACP_MONTHLY_BUDGET_USD; nothing in the engine can raise it`,
     ...(s.scorecard ? [`- Scorecard, last ${s.scorecard.windowDays} days: ${s.scorecard.proven} finished with proof, ${s.scorecard.neededYou} needed the owner, $${s.scorecard.spentUsd.toFixed(4)} spent`] : []),
     "",
     "```json",
@@ -57,7 +59,8 @@ export function parseStatus(content) {
     dryRun: v.dryRun,
     lead: AGENTS.includes(v.lead) ? v.lead : null,
     agentsOnline: AGENTS.filter(a => v.agentsOnline.includes(a)),
-    budget: { month: b.month, spentUsd: b.spentUsd, capUsd: b.capUsd, calls: b.calls, ledgerProblem: b.ledgerProblem ? b.ledgerProblem.slice(0, 200) : null },
+    budget: { month: b.month, spentUsd: b.spentUsd, capUsd: b.capUsd, calls: b.calls, ledgerProblem: b.ledgerProblem ? b.ledgerProblem.slice(0, 200) : null,
+      ...(amount(b.reportedUsd) && count(b.unreportedCalls) && typeof b.settleActual === "boolean" ? { reportedUsd: b.reportedUsd, unreportedCalls: b.unreportedCalls, settleActual: b.settleActual } : {}) },
     counts: Object.fromEntries(COUNTS.map(k => [k, v.counts[k]])),
     ...(parseScorecard(v.scorecard) ? { scorecard: parseScorecard(v.scorecard) } : {}),
   };

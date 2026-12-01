@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { AgentKey } from "./config.ts";
@@ -16,10 +17,14 @@ export interface Rate {
   perRequestUsd?: number;
   /** True when the provider offers a no-cost tier for this model that the engine may use at a $0 cap. */
   freeTier: boolean;
+  /** USD per million input tokens read from the provider's prompt cache / written to it; full input price if unset. */
+  cacheReadPerM?: number;
+  cacheWritePerM?: number;
 }
 
 export const DEFAULT_RATES: Record<AgentKey, Rate> = {
-  claude: { inputPerM: 2, outputPerM: 10, freeTier: false },
+  // Anthropic cache reads are billed at 0.1x input and 5-minute cache writes at 1.25x (Anthropic pricing page).
+  claude: { inputPerM: 2, outputPerM: 10, cacheReadPerM: 0.2, cacheWritePerM: 2.5, freeTier: false },
   chatgpt: { inputPerM: 0.25, outputPerM: 2, freeTier: false },
   gemini: { inputPerM: 0, outputPerM: 0, freeTier: true },
   perplexity: { inputPerM: 1, outputPerM: 1, perRequestUsd: 0.012, freeTier: false },
@@ -34,6 +39,29 @@ export interface LedgerEntry {
   usd: number;
   /** The squadron agent (src/roster.ts) the call was made for, when there was one. */
   member?: string;
+  /** Identity of this reservation, so its settlement replaces it instead of adding a second entry (ARN-172). */
+  id?: string;
+  /** What the provider's own usage report prices this call at. Absent: no report (call failed, lost or unmetered). */
+  reportedUsd?: number;
+  /** The provider answered with a different model than the one priced, so its report can't lower the charge. */
+  modelMismatch?: boolean;
+}
+
+/** The provider's own usage report for one call (src/providers.ts ReportedUsage). */
+export interface UsageReport {
+  requestedModel: string;
+  reportedModel: string;
+  totalInputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+}
+
+/** USD for a provider usage report, cache reads and writes at their own prices. */
+export function reportedCostUsd(rate: Rate, u: UsageReport): number {
+  const read = u.cacheReadTokens ?? 0, write = u.cacheWriteTokens ?? 0;
+  const plain = Math.max(0, u.totalInputTokens - read - write);
+  return (plain * rate.inputPerM + read * (rate.cacheReadPerM ?? rate.inputPerM) + write * (rate.cacheWritePerM ?? rate.inputPerM) + u.outputTokens * rate.outputPerM) / 1_000_000 + (rate.perRequestUsd ?? 0);
 }
 
 export interface LedgerState {
@@ -84,6 +112,13 @@ export class Budget {
 
   /** Why the stored month-to-date spend can't be trusted, or null when it can. Paid calls are refused while set. */
   readonly ledgerProblem: string | null;
+  /**
+   * ARN-172. Off (the default): every call counts at its worst case, as before, and the provider's report is only
+   * recorded beside it. On (ACP_SETTLE_ACTUAL_USAGE=true, the owner's setting): a call that the provider reported,
+   * for the model it was priced as, counts at the reported cost. Either way a report ABOVE the reservation is counted
+   * in full, and the cap (capUsd, from the owner's ACP_MONTHLY_BUDGET_USD) is never changed here.
+   */
+  readonly settleActual: boolean;
 
   /**
    * `resetMonth` (ACP_LEDGER_RESET) is the owner's acknowledgement, for that month only, that a missing or unreadable
@@ -99,8 +134,10 @@ export class Budget {
     now?: Date;
     resetMonth?: string;
     remote?: unknown;
+    settleActual?: boolean;
   }) {
     this.capUsd = opts.capUsd;
+    this.settleActual = opts.settleActual === true;
     this.path = opts.path ?? null;
     this.rates = { ...(opts.rates ?? DEFAULT_RATES) };
     const month = monthKey(opts.now);
@@ -202,9 +239,10 @@ export class Budget {
     return { ok: true };
   }
 
-  record(entry: Omit<LedgerEntry, "usd" | "at">): LedgerEntry {
+  record(entry: Omit<LedgerEntry, "usd" | "at" | "id" | "reportedUsd" | "modelMismatch">): LedgerEntry {
     const full: LedgerEntry = {
       ...entry,
+      id: randomUUID(),
       at: new Date().toISOString(),
       usd: costUsd(this.rates[entry.agent], entry.inputTokens, entry.outputTokens),
     };
@@ -213,13 +251,35 @@ export class Budget {
     return full;
   }
 
+  /**
+   * Settle a reservation against the provider's usage report. Settles once; an unknown id or a second report changes
+   * nothing. Never lowers a charge unless the owner turned settlement on and the report is for the priced model.
+   */
+  settle(id: string, u: UsageReport): LedgerEntry | null {
+    const e = this.state.entries.find((x) => x.id === id);
+    if (!e || e.reportedUsd !== undefined) return null;
+    const reported = reportedCostUsd(this.rates[e.agent], u);
+    if (!Number.isFinite(reported) || reported < 0) return null;
+    // A dated model id ("claude-x-20261101") reports for the alias it was asked as; anything else is another model.
+    const mismatch = !(u.reportedModel === u.requestedModel || u.reportedModel.startsWith(`${u.requestedModel}-`));
+    e.reportedUsd = reported;
+    if (mismatch) e.modelMismatch = true;
+    e.usd = this.settleActual && !mismatch ? reported : Math.max(e.usd, reported);
+    this.persist();
+    return { ...e };
+  }
+
   /** A copy of this month's ledger, for the durable store. */
   snapshot(): LedgerState {
     return structuredClone(this.state);
   }
 
-  summary(): { month: string; spentUsd: number; capUsd: number; calls: number; ledgerProblem: string | null } {
-    return { month: this.state.month, spentUsd: this.spentUsd(), capUsd: this.capUsd, calls: this.state.entries.length, ledgerProblem: this.ledgerProblem };
+  summary(): { month: string; spentUsd: number; capUsd: number; calls: number; ledgerProblem: string | null; reportedUsd: number; unreportedCalls: number; settleActual: boolean } {
+    const reported = this.state.entries.filter((e) => e.reportedUsd !== undefined);
+    return {
+      month: this.state.month, spentUsd: this.spentUsd(), capUsd: this.capUsd, calls: this.state.entries.length, ledgerProblem: this.ledgerProblem,
+      reportedUsd: reported.reduce((n, e) => n + e.reportedUsd!, 0), unreportedCalls: this.state.entries.length - reported.length, settleActual: this.settleActual,
+    };
   }
 
   private persist(): void {
@@ -232,10 +292,15 @@ export class Budget {
 
 /** Union of two ledgers: the later month wins; within one month every distinct entry is kept once. */
 function mergeLedgers(a: LedgerState | null, b: LedgerState): LedgerState {
-  if (!a || a.month < b.month) return b;
-  if (a.month > b.month) return a;
+  if (a && a.month > b.month) return a;
+  if (!a || a.month < b.month) a = { month: b.month, entries: [] };
   const seen = new Map<string, LedgerEntry>();
-  for (const e of [...a.entries, ...b.entries]) seen.set(`${e.at}|${e.agent}|${e.issue}|${e.usd}`, e);
+  // A settled copy of a reservation (same id) wins over the unsettled one, so a call is never counted twice.
+  for (const e of [...a.entries, ...b.entries]) {
+    const key = typeof e.id === "string" && e.id ? `id:${e.id}` : `${e.at}|${e.agent}|${e.issue}|${e.usd}`;
+    const prev = seen.get(key);
+    if (!prev || (prev.reportedUsd === undefined && e.reportedUsd !== undefined)) seen.set(key, e);
+  }
   return { month: a.month, entries: [...seen.values()].sort((x, y) => String(x.at).localeCompare(String(y.at))) };
 }
 

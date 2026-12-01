@@ -9,6 +9,11 @@ export interface Config {
   active: boolean;
   /** When true, every write (Linear, GitHub) is logged instead of performed. Default true. */
   dryRun: boolean;
+  /**
+   * ARN-172: count a call at the provider's reported cost instead of its worst case. Off by default. It never raises
+   * the cap; it changes how spend under the cap is counted. Set only by the owner, as ACP_SETTLE_ACTUAL_USAGE.
+   */
+  settleActualUsage: boolean;
   /** Hard monthly cap in USD across all paid model calls. 0 = free tiers only. */
   monthlyBudgetUsd: number;
   /** Default lead AI when a command title doesn't name one. A suspended lead is accepted here (so a disabled engine
@@ -96,6 +101,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     active: bool(env["ACP_ACTIVE"], false),
     dryRun: bool(env["ACP_DRY_RUN"], true),
     monthlyBudgetUsd: num(env["ACP_MONTHLY_BUDGET_USD"], 0),
+    settleActualUsage: bool(env["ACP_SETTLE_ACTUAL_USAGE"], false),
     defaultLead: lead,
     linearTeamKey: env["ACP_LINEAR_TEAM_KEY"] ?? "ARN",
     pollSeconds: num(env["ACP_POLL_SECONDS"], 120),
