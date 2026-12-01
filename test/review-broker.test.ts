@@ -36,3 +36,11 @@ test("invalid broker bindings refuse without marking dispatch",async()=>{
  for(const patch of [{repo:"outside/repo"},{taskId:"invalid"},{pr:0},{headSha:"short"},{key:"forged"},{reviewer:"codex"},{reviewer:"gemini"}]) assert.equal(await store.reserve({...intent,...patch}),false);
  assert.deepEqual(counts(),{marks:0,unknown:0});
 });
+
+test("broker scope is pinned and duplicate local requests are refused",async()=>{
+ const {broker,counts}=fixture();const mutable={...scope};const store=reviewBrokerStore(broker,mutable);
+ mutable.tenantId="";mutable.zeroTariffId="";
+ assert.equal(await store.reserve(intent),true);
+ assert.equal(await store.reserve(intent),false);
+ await store.finish(intent.key,"unknown");assert.deepEqual(counts(),{marks:1,unknown:1});
+});
