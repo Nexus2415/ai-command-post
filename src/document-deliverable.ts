@@ -2,17 +2,17 @@
 import { createHash } from "node:crypto";
 import { harmCheck } from "./policy.ts";
 export const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-/** Formats the engine can write (ARN-169 Word, ARN-195 PDF). */
-export type DocumentMime = typeof DOCX_MIME | "application/pdf";
+/** Formats the engine can write (ARN-169 Word, ARN-195 PDF, Excel). */
+export type DocumentMime = typeof DOCX_MIME | "application/pdf" | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const uuid = (x: unknown): x is string => typeof x === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const digest = (b: Buffer) => createHash("sha256").update(b).digest("hex");
-const text = (x: unknown, max: number): x is string => typeof x === "string" && x.trim().length>0 && x.length<=max && !/[\u0000-\u001f\u007f\ufffe\uffff\uD800-\uDFFF]/u.test(x);
-const xml = (s: string) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&apos;");
+export const text = (x: unknown, max: number): x is string => typeof x === "string" && x.trim().length>0 && x.length<=max && !/[\u0000-\u001f\u007f\ufffe\uffff\uD800-\uDFFF]/u.test(x);
+export const xml = (s: string) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&apos;");
 const NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const paragraph = (s:string,bold=false,size=22) => '<w:p><w:r><w:rPr>'+ (bold?'<w:b/>':'') +'<w:sz w:val="'+size+'"/></w:rPr><w:t xml:space="preserve">'+xml(s)+'</w:t></w:r></w:p>';
 const crc32 = (b:Buffer) => {let c=0xffffffff;for(const x of b){c^=x;for(let j=0;j<8;j++)c=(c>>>1)^((c&1)?0xedb88320:0);}return (c^0xffffffff)>>>0;};
 // Fixed ZIP entries, stored without compression; no paths or relationships supplied by a model.
-function zip(entries:readonly [string,string][]):Buffer {
+export function zip(entries:readonly [string,string][]):Buffer {
   const local:Buffer[]=[],central:Buffer[]=[];let offset=0;
   for(const [name,value] of entries){
     const n=Buffer.from(name),b=Buffer.from(value),crc=crc32(b);
