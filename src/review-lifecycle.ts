@@ -65,15 +65,15 @@ export function planRequests(cards: readonly Card[], ledger: ReadonlySet<string>
   // One request per head, whoever was chosen: replay must not flip to another reviewer and ask again.
   const done = (c: Card) => { const p = `acp-review:${c.repo}#${c.pr}@${c.headSha}:`; return [...ledger, ...seen].some((k) => k.startsWith(p)); };
   for (const card of cards) {
-    if (!safeBinding(card)) continue;
-    if (card.state === "unassigned") {
+    if (!safeBinding(card) || !card.implementer || !ACTIVE.has(card.implementer)) continue;
+    if (card.state === "unassigned" && card.assignedReviewer===null && card.requestKey===null && card.activity.evidence==="none_observed" && card.activity.reviewer===null) {
       const reviewer = chooseReviewer(card.implementer ?? undefined, eligible, work);
       if (!reviewer) { plan.skipped.push({ key: `${card.repo}#${card.pr}@${card.headSha}`, why: "no eligible distinct reviewer" }); continue; }
       const key = requestKey(card.repo, card.pr, card.headSha, reviewer);
       if (done(card)) { plan.skipped.push({ key, why: "already requested for this head" }); continue; }
       seen.add(key); work[reviewer] = (work[reviewer] ?? 0) + 1;
       plan.assign.push({ card, reviewer, key });
-    } else if (card.state === "queued" && card.requestKey && card.activity.evidence==="none_observed" && card.reason.startsWith("Assigned to ") && card.assignedReviewer && ACTIVE.has(card.assignedReviewer) && eligible.includes(card.assignedReviewer) && !sameReviewFamily(card.assignedReviewer,card.implementer) && card.requestKey===requestKey(card.repo,card.pr,card.headSha,card.assignedReviewer)) {
+    } else if (card.state === "queued" && card.requestKey && card.activity.evidence==="none_observed" && card.activity.reviewer===null && card.reason.startsWith("Assigned to ") && card.assignedReviewer && ACTIVE.has(card.assignedReviewer) && eligible.includes(card.assignedReviewer) && !sameReviewFamily(card.assignedReviewer,card.implementer) && card.requestKey===requestKey(card.repo,card.pr,card.headSha,card.assignedReviewer)) {
       if (done(card)) { plan.skipped.push({ key: card.requestKey, why: "already requested for this head" }); continue; }
       seen.add(card.requestKey);
       plan.request.push({ card, key: card.requestKey });
