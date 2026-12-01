@@ -2,20 +2,17 @@
 
 Owner: Darius. Built 2026-10-07 in a Claude session that couldn't reach GitHub or the provider APIs, so everything below marked **unverified** has only been tested against fakes.
 
-## Where it stands (2026-10-20)
+## Where it stands (2026-12-01)
 
-- **Built and merged:** the engine (plan, work, reconcile), the password-locked website console at https://ai-command-post.vercel.app (`/api/console` reads, `/api/intake` files commands and questions), the fail-closed Eve adapter and OIDC preflight (dispatch unsupported), the broker adapter and manager seam (synthetic only), authenticated intake bound to opsdesk's owner intake grants (ARN-122), and PR path validation (ARN-119).
-- **Refused in code:** Gemini (suspended by the owner, ARN-115) and Eve dispatch. Engine pull requests default to off (`ACP_ALLOW_PULL_REQUESTS`) and the spend cap defaults to $0, but both are settings, not code.
-- **Current engine state is unknown.** Whether the engine runs, and which AIs it could use, depends on repo variables and Actions secrets this file can't see. Every other AI's key is still supported in code; only Gemini is refused. Earlier notes that the engine was "off" are historical observations, not current facts.
-- **Other AIs paused (owner decision, 2026-10-20):** the owner paused ChatGPT, Perplexity and Codex as reviewers and workers until further notice. This is a working rule, not evidence of which keys or secrets are configured.
-- **Engine flags are not verified safe.** On 2026-10-30 the last 100 scheduled Engine runs, up to 07:44 UTC that day, were all *skipped*. The workflow skips the job unless `vars.ACP_ACTIVE == 'true'`, so `ACP_ACTIVE` was not `true` at those runs. That is evidence about past runs, not a live setting. The variables themselves can't be read from a Claude session, earlier records say `ACP_ACTIVE=true` and `ACP_DRY_RUN=false` were set, and the present value of `ACP_DRY_RUN` is **unknown**. Check the latest Engine run and Settings → Secrets and variables → Actions → Variables before relying on any flag. Changing a flag, resetting the ledger, applying a migration or activating anything needs the owner's specific written approval in Linear.
-- **Owner-only steps left** are listed in `docs/OWNER-CHECKLIST.md`, which is the current reference. The task list below is a historical record, not instructions.
+- **The engine is on, with live writes and a $50 monthly cap** (Engine run 2026-12-01 04:53 UTC logged `ACTIVE · live writes · cap $50 · claims signed, atomic · stop switch connected`). Agents work as a squadron with per-agent caps (`src/roster.ts`); engine pull requests are always drafts and only the owner merges.
+- **Refused in code:** Gemini (suspended by the owner, ARN-115) and Eve dispatch. The code defaults stay safe (`ACP_ACTIVE` off, dry run, $0 cap, PRs off); the live values are repo settings the owner chose.
+- **Owner-only steps** are in `docs/OWNER-CHECKLIST.md`. The October notes below are a historical record, not instructions.
 
 ## Owner decisions already made
 
 - Separate repo (not inside Arnexyia / opsdesk-harmony).
 - Lead AI is switchable per command; default Claude.
-- Monthly AI spend cap **$0** (free tiers only) until the owner raises it.
+- Monthly AI spend cap: $0 at first; **$50 since 2026-11-30** by the owner's decision. Raising it needs his say-so.
 - Dashboard first, engine second.
 
 ## State

@@ -1,59 +1,45 @@
 # Owner checklist
 
-Historical 2026-10-20 owner notes. The old step order is no longer authoritative; verify each prerequisite and approval afresh.
+What only Darius does, and how things stand. Updated 2026-12-01 (ARN-127). The October version of this file told
+the reader the engine was blocked at a $0 budget; that is no longer true, so it was replaced.
 
-> **Safety status, 2026-10-26 (source-only):** This reference is **not an authorization to execute**. Verify current GitHub `main`, exact PR heads and checks, Linear owner decisions, and authoritative deployed state before acting. Darius alone merges. Production/deployment, schema migration, secrets, flags, billing, live workers, role grants, Stage 3, `limited_live_ready`, and client-data actions require Darius's specific written Linear approval. Merged source and synthetic tests do not prove live readiness. Gemini remains suspended; engine activation and spending remain blocked. See [ARN-45](https://linear.app/arnexyia/issue/ARN-45).
+## How the engine stands (checked 2026-12-01)
 
-## 1. Source merge decisions (owner-only, not an execution queue)
+The scheduled Engine run at 04:53 UTC on 2026-12-01 logged:
+`ACTIVE · live writes · cap $50 · claims signed, atomic · stop switch connected`.
 
-This document's 2026-10-20 PR sequence is superseded. ACP PRs #54–#60 and opsdesk #199 are historical work; do **not** merge or re-open them based on this checklist. Confirm each PR's current merged/open/draft state and exact head from GitHub before considering any change. Opsdesk #199 and #200 are merged **source**; that does not establish canonical Supabase application.
+- The engine is on by the owner's decision. The monthly cap is **$50** (since 2026-11-30); each agent has its own
+  share, set in code (`src/roster.ts`). Raising the cap, or any agent's share, needs the owner's say-so.
+- Engine pull requests are always drafts. Merging is always the owner's click, and a merge to `main` deploys.
+- Gemini stays suspended in code (`SUSPENDED_AGENTS`), whatever its key.
+- These settings live under GitHub → `ai-command-post` → Settings → Secrets and variables → Actions → Variables.
+  A later run's first log line is the current truth; this file is a snapshot.
 
-The current ACP open-PR queue and its independent reviews are tracked in [ARN-45](https://linear.app/arnexyia/issue/ARN-45), not this static document. No ACP PR is approved for merge by this checklist. A successful GitHub check or Vercel preview is not a production acceptance test. Darius alone makes merge decisions and records any required production/deployment authorization in Linear. No agent may merge or switch a deployment.
+## Only the owner does these
 
-## 2. Rate-limit the website password (F3)
+- Merge a pull request (GitHub: Ready for review, then Merge).
+- Change a repo variable or secret, the budget, or any agent's cap.
+- Apply a database change in the Supabase SQL Editor.
+- Change Vercel settings, the firewall or the site password.
+- Connect a payment, marketplace or email account, publish anything outside the business, or approve an email.
 
-Project records report that an `API rate limit` rule was published on 2026-10-21 for `/api/` (30 requests per 60 seconds per IP, returning 429). **Current active firewall state has not been independently verified by this checklist.** First open the Vercel `arnexyia-command-post` project's **Firewall** and verify that the rule is present, active and correctly scoped. Do not create a duplicate rule or assume the historical report proves current protection.
+## To stop everything
 
-If the rule is missing or misconfigured, **stop** and obtain Darius's specific written Linear approval for the proposed production firewall change. The steps below are historical reference only; recheck the provider UI and plan before an authorized operator makes any change:
+Use **Stop everything** on the site's Settings page. It halts each run before any model call, tool call or new
+step. If the site is unreachable, set repo variable `ACP_ACTIVE` to `false`; the next run does nothing.
 
-1. Open the Vercel dashboard, select the **arnexyia** team and **arnexyia-command-post** project.
-2. Open **Firewall** and inspect existing rules; only if the approved rule is absent, choose **Configure** and **+ New Rule**.
-3. Name it `API rate limit`.
-4. Under **If**, choose **Request Path**, then **Starts with**, and enter `/api/`.
-5. Under **Then**, choose **Rate Limit**:
-   - **Fixed window**, **60 seconds**, **30 requests**.
-   - Keyed by **IP**.
-   - Action: **Too Many Requests (429)**.
-6. Click **Save Rule**, then **Review Changes**, then **Publish**.
+## Only if the run log says the spend ledger is unreadable
 
-The plan may limit available rules. If **Rate Limit** is unavailable, record the blocker in ARN-45; do not silently substitute a code change or publish another rule without review and written approval.
+The engine refuses paid calls when it can't trust its spend record. Fix: set repo variable `ACP_LEDGER_RESET` to
+the current month (for example `2026-12`), then delete it after the next run. A reset restarts that month's
+count at $0, so check the month's spend on the provider's billing page first.
 
-## 3. Canonical Supabase preflight (owner-gated)
+## Tidy-ups
 
-Canonical Supabase migration state is **not established** by GitHub source or by this checklist. Do not assume a particular project is paused, restored, healthy, or migrated. Migrations 0030–0035 must be assessed individually against the owner-identified authoritative database.
+- Keep two-factor sign-in on for your GitHub account (github.com → Settings → Password and authentication). This
+  account can merge to a live site.
+- Keep the Vercel firewall rule `API rate limit` (30 requests per minute per visitor on `/api/`).
 
-Before any connection, Darius must record in Linear the exact database/project, named operator and permitted **read-only metadata** scope. Inspect only the approved catalog and migration-ledger metadata; no row data, secrets, grants, writes, role changes or migrations. A separate specific written owner decision is required for any canonical schema application and rollout. A migration existing on `main` is not evidence of deployment. See [ARN-45](https://linear.app/arnexyia/issue/ARN-45), [ARN-122](https://linear.app/arnexyia/issue/ARN-122) and [ARN-123](https://linear.app/arnexyia/issue/ARN-123).
+## Workspace
 
-## 4. Engine activation remains blocked
-
-**Do not assume the current GitHub Actions variables are safe.** Earlier project records say `ACP_ACTIVE=true` and `ACP_DRY_RUN=false` were set; their **present values are unverified** here. Darius or a specifically authorized operator must check **GitHub → Settings → Secrets and variables → Actions → Variables** before relying on them. The intended safe configuration is `ACP_ACTIVE=false`, `ACP_DRY_RUN=true`, `ACP_ALLOW_PULL_REQUESTS=false` and a $0 budget, but **even a corrective flag change requires Darius's specific written Linear approval**. Gemini's source suspension and the $0 budget are not substitutes for verifying runtime state or authority. Never activate a worker, enable agent PR writes, restore Gemini, or permit paid/provider-credit calls on this document's authority.
-
-The next internal milestone remains: an explicitly owner-issued, unseeded/default-deny subject+tenant+task+expiry grant, tenant-bound durable intake/claim, one synthetic zero-cost execution or refusal, independently verified receipt and truthful console state, then restart/kill/idempotency. Existing synthetic/disposable PostgreSQL proofs do not establish deployed OIDC mapping, canonical Supabase state, or a real worker. Each restricted activation, role mapping, credential, billing or deployment step needs its own specific written owner approval in Linear. Stage 3 and Limited Live remain closed.
-
-## 5. Only if the panel says "Blocked: … spend ledger"
-
-The engine refuses paid calls when it can't trust its spend record.
-
-1. Add the repo variable `ACP_LEDGER_RESET` with the current month, for example `2026-10`. This restarts that month's record at $0.
-2. Delete the variable after the next run.
-
-Only do this after a separate specific written owner decision, verified spend reconciliation and a safe recovery plan. A reset can erase evidence of prior spend; do not infer zero usage from a missing ledger.
-
-## 6. Tidy-ups
-
-- **Gemini key hygiene (owner-gated).** Verify whether a `GEMINI_API_KEY` secret exists without revealing its value. Removal or any secret change requires Darius's specific written Linear approval; the Gemini suspension remains in force regardless.
-- **Turn on two-factor sign-in for your GitHub account.** Go to github.com, click **Settings**, then **Password and authentication**, then **Enable two-factor authentication**. This account can merge to a live site.
-- **Do not activate Eve.** Actual deployed dispatch/role state must be independently verified. Intake-grant and `broker_intake` JWT mapping gates remain owner-controlled in opsdesk-harmony.
-
-## Workspace (Phase 1)
-Setup for the new Workspace page (projects, threads, chat, plugins, project memory) is in `docs/WORKSPACE.md`, under "Everything the owner does to start using the workspace".
+Setup for the Workspace page (projects, threads, chat, plugins, project memory) is in `docs/WORKSPACE.md`.
