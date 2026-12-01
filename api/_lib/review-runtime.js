@@ -1,5 +1,4 @@
-// ARN-176: plain JavaScript server runtime mirror of review-check, review-lifecycle and review-read.
-// Keep behavior aligned with source; no dispatch or mutations.
+// ARN-176: canonical shared review decision and read runtime; no dispatch or mutations.
 export const sameReviewFamily = (a,b) => a === b || (["chatgpt","codex"].includes(a) && ["chatgpt","codex"].includes(b));
 export function independentReview(pr, logins) {
   const notes = [];
@@ -8,13 +7,14 @@ export function independentReview(pr, logins) {
   const latest = new Map();
   for (const r of pr.reviews) {
     const ai = logins.get(r.login.toLowerCase());
-    if (!ai) { notes.push(`${r.login}: not an AI app identity, so not an independent AI review`); continue; }
+    if (!ai || !ACTIVE.has(ai)) { notes.push(`${r.login}: not an AI app identity, so not an independent AI review`); continue; }
     if (sameReviewFamily(ai, author)) { notes.push(`${r.login}: the PR's own author`); continue; }
     if (r.commitId !== pr.headSha) { notes.push(`${r.login}: reviewed an older commit`); continue; }
     if (r.state !== "APPROVED" && r.state !== "CHANGES_REQUESTED") continue;
     const at = Date.parse(r.submittedAt);
+    if (!Number.isFinite(at)) { notes.push(`${r.login}: invalid review timestamp`); continue; }
     const prev = latest.get(ai);
-    if (!prev || (!Number.isNaN(at) && at >= prev.at)) latest.set(ai, { state: r.state, at: Number.isNaN(at) ? 0 : at });
+    if (!prev || at > prev.at || (at === prev.at && r.state === "CHANGES_REQUESTED")) latest.set(ai, { state: r.state, at });
   }
   // Any standing request for changes outweighs an approval from another AI.
   const blocking = [...latest].find(([, v]) => v.state === "CHANGES_REQUESTED");
@@ -63,8 +63,9 @@ export const requestKey = (repo, pr, headSha, reviewer) => `acp-review:${repo}#$
 /** Deterministic: never the implementer, least load first, then the order of `eligible`. */
 export function chooseReviewer(implementer, eligible, load = {}) {
   if (!implementer || !ACTIVE.has(implementer)) return undefined;
+  const weight = id => Number.isSafeInteger(load[id]) && load[id]>=0 ? load[id] : Number.MAX_SAFE_INTEGER;
   const pool = [...new Set(eligible)].map((id, i) => ({ id, i })).filter((e) => ACTIVE.has(e.id) && !sameReviewFamily(e.id, implementer));
-  pool.sort((a, b) => (load[a.id] ?? 0) - (load[b.id] ?? 0) || a.i - b.i);
+  pool.sort((a, b) => (Object.hasOwn(load,a.id)?weight(a.id):0) - (Object.hasOwn(load,b.id)?weight(b.id):0) || a.i - b.i);
   return pool[0]?.id;
 }
 
@@ -144,7 +145,7 @@ export async function readReviewCard(binding, token, logins,
   try {
     const p=await get("/pulls/"+binding.pr);
     const sha=p?.head?.sha;
-    if(p?.number!==binding.pr||p?.base?.repo?.full_name!==binding.repo||p?.head?.repo?.full_name!==binding.repo||
+    if(!SHA.test(p?.base?.sha ?? "") || p?.number!==binding.pr||p?.base?.repo?.full_name!==binding.repo||p?.head?.repo?.full_name!==binding.repo||
         p?.base?.ref!=="main"||!(/^[a-f0-9]{40}$/).test(sha)||!["open","closed"].includes(p?.state)||
         typeof p?.merged!=="boolean"||typeof p?.draft!=="boolean") return unknown();
     input.headSha=sha;input.ci.headSha=sha;input.closed=p.state==="closed"||p.merged;
@@ -167,13 +168,13 @@ export async function readReviewCard(binding, token, logins,
         r.pull_requests.some((x)=>x.number===binding.pr&&x.head?.sha===sha&&x.base?.ref==="main"));
       candidates.sort((a,b)=>b.run_number-a.run_number||b.run_attempt-a.run_attempt);
       const last=candidates[0];
-      if(!last||!Number.isSafeInteger(last.run_number)||!Number.isSafeInteger(last.run_attempt)) statuses.push("unknown");
+      if(!last||!Number.isSafeInteger(last.run_number)||last.run_number<1||!Number.isSafeInteger(last.run_attempt)||last.run_attempt<1) statuses.push("unknown");
       else if(last.status!=="completed") statuses.push(["queued","in_progress","waiting","requested","pending"].includes(last.status)?"pending":"unknown");
       else statuses.push(last.conclusion==="success"?"success":"failure");
     }
     input.ci.status=statuses.includes("failure")?"failure":statuses.includes("unknown")||!statuses.length?"unknown":statuses.includes("pending")?"pending":"success";
     const again=await get("/pulls/"+binding.pr);
-    if(again?.head?.sha!==sha||again?.base?.sha!==p.base.sha||again?.draft!==p.draft||again?.mergeable!==p.mergeable||
+    if(again?.number!==binding.pr||again?.title!==p.title||again?.head?.sha!==sha||again?.base?.sha!==p.base.sha||again?.draft!==p.draft||again?.mergeable!==p.mergeable||
       again?.state!==p.state||again?.merged!==p.merged||again?.updated_at!==p.updated_at) return unknown();
     input.nowMs=now();input.complete=true;
     const card=projectCard(input,logins,eligible);
@@ -184,7 +185,7 @@ export async function readReviewCard(binding, token, logins,
       if(p.draft||p.mergeable!==true||cmp?.behind_by!==0||current?.object?.sha!==p.base.sha)
         return {...card,state:"blocked_unknown",reason:"Review approved, but draft, conflicts or current base must be reconciled before owner merge"};
       const final=await get("/pulls/"+binding.pr);
-      if(final?.head?.sha!==sha||final?.base?.sha!==p.base.sha||final?.state!=="open"||final?.merged!==false||final?.draft!==false||final?.mergeable!==true||final?.updated_at!==p.updated_at) return unknown();
+      if(final?.number!==binding.pr||final?.title!==p.title||final?.head?.sha!==sha||final?.base?.sha!==p.base.sha||final?.state!=="open"||final?.merged!==false||final?.draft!==false||final?.mergeable!==true||final?.updated_at!==p.updated_at) return unknown();
     }
     // Commercial repo has additional path-specific gates; generic validation alone cannot approve its merge.
     if(binding.repo==="Nexus2415/opsdesk-harmony"&&card.state==="ready_for_owner_merge")
