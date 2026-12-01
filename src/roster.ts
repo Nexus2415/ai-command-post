@@ -62,12 +62,12 @@ export const ROSTER: readonly RosterAgent[] = Object.freeze([
   {
     id: "engineer", name: "Engineer", section: "systems", runsOn: "claude", monthlyCapUsd: 20,
     role: "Builds and maintains the platform's code as small draft pull requests with passing checks.",
-    tools: ["github.read_file", "github.read_files", "github.list_tree", "github.search_issues", "github.open_pull_request", "github.update_pull_request", "github.pr_checks", "linear.comment"],
+    tools: ["github.read_file", "github.read_files", "github.list_tree", "github.search_issues", "github.open_pull_request", "github.update_pull_request", "github.pr_diff", "github.pr_checks", "linear.comment"],
   },
   {
     id: "inspector", name: "Inspector", section: "systems", runsOn: "claude", monthlyCapUsd: 8,
     role: "Independently checks other agents' work: reads the code and test results, and reports what is wrong. Never writes code.",
-    tools: ["github.read_file", "github.read_files", "github.list_tree", "github.pr_checks", "vercel.list_deployments", "vercel.deployment_status", "linear.comment"],
+    tools: ["github.read_file", "github.read_files", "github.list_tree", "github.pr_diff", "github.pr_checks", "vercel.list_deployments", "vercel.deployment_status", "linear.comment"],
   },
   {
     id: "writer", name: "Writer", section: "production", runsOn: "claude", monthlyCapUsd: 6,

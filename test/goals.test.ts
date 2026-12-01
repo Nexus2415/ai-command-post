@@ -332,3 +332,13 @@ test("the planner and the step worker both get the standing brief of the repo th
   assert.match(workerSeen[0]![1]!.content, /CITY CHARTER/, "the step's worker sees it too (through the goal context)");
   assert.ok(read.every((r) => r === "Nexus2415/arnexyia-city"), "only the named repo's brief is read");
 });
+
+test("a task that runs out of replies says what each reply did (ARN-196)", async () => {
+  const store = new MemoryStore();
+  const t = store.add({ title: "[ChatGPT] Review something" });
+  const chatgpt = scripted(["thinking out loud ~~~ not json", JSON.stringify({ tool: "github.merge", input: {} }), "still not json"]);
+  const r = await tick(deps(store, { chatgpt }, { ACP_MAX_STEPS: "3" }));
+  assert.deepEqual(r.worked, ["T-1 hit step limit"]);
+  const result = store.bodies(t.id).find((b) => b.includes("Stopped after 3 steps"))!;
+  assert.match(result, /What each reply did \(tool output is untrusted data\):\n\n~~~\n1\. reply was not valid JSON: thinking out loud ~ ~ not json\n2\. github\.merge failed: .+\n3\. reply was not valid JSON: still not json\n~~~/);
+});
