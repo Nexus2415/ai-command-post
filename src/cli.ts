@@ -69,6 +69,19 @@ async function main() {
     // Shared memory between tasks (src/memory.ts): read and written only on live runs, never in a dry run.
     ...((): Pick<Deps, "memory"> => { const m = cfg.dryRun ? undefined : memoryStoreFrom(process.env, fetch, (l) => console.log(l)); return m ? { memory: m } : {}; })(),
     log: (l) => console.log(l),
+    // Standing briefs (src/briefs.ts): each named repo's CLAUDE.md, read once per run with the lead's GitHub App token.
+    repoBrief: ((cache: Map<string, Promise<string | null>>) => (repo: string) => {
+      if (!cache.has(repo)) cache.set(repo, (async () => {
+        const token = (await tokens.tokenFor(cfg.defaultLead).catch(() => undefined)) ?? cfg.keys.github;
+        if (!token) return null;
+        const r = await fetch(`https://api.github.com/repos/${repo}/contents/CLAUDE.md`, {
+          headers: { accept: "application/vnd.github.raw+json", authorization: `Bearer ${token}`, "x-github-api-version": "2022-11-28" },
+          signal: AbortSignal.timeout(15_000),
+        });
+        return r.ok ? await r.text() : null;
+      })().catch(() => null));
+      return cache.get(repo)!;
+    })(new Map()),
     toolEnv: (issue) => ({
       githubToken: cfg.keys.github,
       ...((): { githubAuth?: () => Promise<string | undefined> } => {

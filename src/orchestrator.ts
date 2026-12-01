@@ -15,6 +15,7 @@ import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.t
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
+import { briefsFor } from "./briefs.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
@@ -80,6 +81,8 @@ export interface Deps {
   now?: () => number;
   /** Shared engine memory (src/memory.ts): lessons earlier tasks left. Unset = every task starts cold. */
   memory?: MemoryStore;
+  /** Reads a repo's standing brief (its CLAUDE.md, src/briefs.ts). Unset = tasks get no brief. */
+  repoBrief?: (repo: string) => Promise<string | null>;
 }
 
 export interface TickReport {
@@ -372,7 +375,7 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
         ? goalPlanPrompt(d, lead, limit, false)
         : `You are ${AGENTS[lead].name}, the lead AI with command authority for this request. Break the owner's command into at most ${MAX_SUBTASKS} concrete sub-tasks and assign each to the best agent on the roster. Prefer fewer, well-scoped tasks. Include one independent review or challenge task when the stakes justify it.\n\nRoster (only these agents can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only:\n{"summary":"one paragraph plan",${TASKS_JSON}}`,
     },
-    { role: "user", content: `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}` },
+    { role: "user", content: `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}` },
   ];
   if (goal && limit <= 0) {
     report.waiting.push(`${cmd.identifier}: goals are off (ACP_GOAL_MAX_TASKS is 0)`);
@@ -455,7 +458,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
   const room = Math.min(MAX_SUBTASKS, d.cfg.goalMaxTasks - steps.length);
   const messages: ChatMessage[] = [
     { role: "system", content: goalPlanPrompt(d, lead, Math.max(room, 0), true) },
-    { role: "user", content: `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}` },
+    { role: "user", content: `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}` },
   ];
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
   const out = await callModel(d, lead, goal, messages, PLAN_TOKENS);
@@ -555,7 +558,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       role: "system",
       content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}${d.memory ? REMEMBER_RULE : ""}${handoffRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
     },
-    { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
+    { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${await briefsFor(`${task.title}\n${task.description}\n${opts.context ?? ""}`, d.cfg.githubRepos, d.repoBrief)}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
   ];
 
   // Re-read claims immediately before writing ours, to narrow (not close) the race window.
