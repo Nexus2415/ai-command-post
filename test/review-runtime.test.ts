@@ -42,3 +42,15 @@ test("server review reader fails closed on incomplete, changed, fork, draft or b
  assert.equal((await readReviewCard({...binding,ownerHeld:true},"synthetic",new Map(),["codex"],f,clock)).state,"owner_held");
  assert.equal(calls.length,0);
 });
+
+test("Vercel reader and typed reader return identical evidence and requests",async()=>{
+ for(const opts of [{},{draft:true},{missing:true},{stale:true},{badRepo:true},{partial:true},{behind:true}]){
+  for(const b of [binding,{...binding,ownerHeld:true},{...binding,implementer:"codex"},{...binding,assigned:undefined},{...binding,taskId:"ARN-901"}]){
+   const a=fixture(opts),z=fixture(opts);
+   const expected=await sourceReader(b,"synthetic",new Map(),["codex"],a.f,clock);
+   const actual=await runtimeReader(b,"synthetic",new Map(),["codex"],z.f,clock);
+   assert.deepEqual(actual,expected,JSON.stringify({opts,b}));
+   assert.deepEqual(z.calls,a.calls);
+  }
+ }
+});
