@@ -5,6 +5,11 @@ on:
   schedule:
     # Off-peak minutes: GitHub often delays or drops schedules on the busy :00/:15/:30/:45 marks.
     - cron: "7,22,37,52 * * * *"
+  # GitHub fires the schedule only every few hours in practice (run history 2026-11-26..12-01), so a merge used to sit
+  # until someone pressed Run. A merge to main wakes the engine at once: a goal step waiting for that merge moves on.
+  # It is an ordinary run: ACP_ACTIVE, the budget, the caps and Stop everything bound it, and an idle run calls no model.
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       chain:

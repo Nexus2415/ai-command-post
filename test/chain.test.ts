@@ -46,3 +46,10 @@ test("the workflow starts the next run only when the engine says so, with the mi
   assert.match(wf, /ACP_CHAIN: \$\{\{ inputs\.chain \}\}/);
   assert.match(wf, /cancel-in-progress: false/, "the next run queues behind this one instead of cancelling it");
 });
+
+test("a merge to main wakes the engine, and that run is bound like any other", () => {
+  const wf = readFileSync(new URL("../.github/workflows/engine.yml", import.meta.url), "utf8");
+  assert.match(wf, /\n  push:\n    branches: \[main\]\n/);
+  assert.match(wf, /if: vars\.ACP_ACTIVE == 'true'/, "the on/off switch still gates every run");
+  assert.doesNotMatch(wf, /pull_request_target|pull_request:/, "a pull request (anyone's branch) never starts the engine");
+});

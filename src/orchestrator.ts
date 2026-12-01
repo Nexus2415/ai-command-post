@@ -531,7 +531,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const base = AGENTS[agent];
   const profile = member ? { ...base, name: member.name, role: member.role, tools: base.tools.filter((t) => member.tools.includes(t)) } : base;
   // Links the task names are fetchable; links in later tool results are added as they arrive (exact match only).
-  const env: ToolEnv = { ...d.toolEnv(task), allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), openedBranches: new Set(), openedPullRequests: [] };
+  const env: ToolEnv = { ...d.toolEnv(task), taskIdentifier: task.identifier, allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), openedBranches: new Set(), openedPullRequests: [] };
   if (env.document?.taskId !== task.id) env.document = undefined;
   env.documentReceipt = undefined; // Never borrow a receipt from an earlier attempt.
   // A review or fix task in the review loop (src/review-loop.ts) is known only by the engine's signed link on it.
@@ -730,7 +730,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       const prs = env.openedPullRequests ?? [];
       if (status === "done" && opts.holdForMerge && prs.length) {
         // A goal step with a pull request stays In Progress until the owner merges it, so the next step builds on it.
-        await d.store.comment(task.id, signed(d, "result", task.id, `${result}\n\nThis step of goal ${opts.holdForMerge} stays In Progress until its pull request is merged: ${prs.join(", ")}. The goal's next step waits for it. After merging, Linear usually marks this step Done by itself; if it doesn't, mark it Done.`));
+        await d.store.comment(task.id, signed(d, "result", task.id, `${result}\n\nThis step of goal ${opts.holdForMerge} stays In Progress until its pull request is merged: ${prs.join(", ")}. The goal's next step waits for it. The pull request's title names this step, so merging it marks this step Done in Linear and the goal moves on; if it is ever still open after the merge, mark it Done.`));
       } else if (status === "done") {
         await d.store.comment(task.id, signed(d, "result", task.id, result));
         await d.store.setState(task.id, d.cfg.linearTeamKey, "completed");
