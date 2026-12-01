@@ -2,8 +2,8 @@
 import { createHash } from "node:crypto";
 import { harmCheck } from "./policy.ts";
 export const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-/** Formats the engine can write (ARN-169 Word, ARN-195 PDF, Excel). */
-export type DocumentMime = typeof DOCX_MIME | "application/pdf" | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+/** Formats the engine can write (ARN-169 Word, ARN-195 PDF, Excel, PowerPoint). */
+export type DocumentMime = typeof DOCX_MIME | "application/pdf" | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 const uuid = (x: unknown): x is string => typeof x === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
 const digest = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 export const text = (x: unknown, max: number): x is string => typeof x === "string" && x.trim().length>0 && x.length<=max && !/[\u0000-\u001f\u007f\ufffe\uffff\uD800-\uDFFF]/u.test(x);

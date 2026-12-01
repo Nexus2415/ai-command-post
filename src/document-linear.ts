@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { DOCX_MIME, renderDocx, type DocumentCapability, type DocumentMime, type DocumentReceipt, type DocumentRow } from "./document-deliverable.ts";
 import { PDF_MIME, renderPdf } from "./document-pdf.ts";
 import { renderXlsx, XLSX_MIME } from "./document-xlsx.ts";
+import { PPTX_MIME, renderPptx } from "./document-pptx.ts";
 import type { StopCheck } from "./stop-switch.ts";
 
 export interface LinearAttachment { id: string; url: string; title: string; subtitle: string | null }
@@ -40,6 +41,8 @@ export const MAX_DOCUMENT_BYTES = 300_000;
 const PDF_WORDS = /\b(?:as|in|into)\s+(?:a\s+)?pdf(?:\s+(?:document|file|format))?\s*(?:[.,;:)!]|$)|\(\s*pdf\s*\)|\bpdf\s+(?:doc|document|file|report|guide|brief)\s+(?:of|for|with|on|about)\b|^pdf$/i;
 // Excel: "as a spreadsheet", "as an Excel workbook", "(XLSX)", "spreadsheet of ..."; never "fix the spreadsheet export".
 const XLSX_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?(?:excel\s+)?(?:spreadsheet|workbook|xlsx)\b|\b(?:as|in|into|to)\s+(?:an\s+)?excel(?:\s+file)?\b|\(\s*(?:xlsx|excel)\s*\)|\b(?:excel\s+)?spreadsheet\s+(?:of|for|with|tracking|comparing)\b|^(?:xlsx|excel|spreadsheet)$/i;
+// PowerPoint: "as a slide deck", "as a PowerPoint presentation", "(PPTX)", "slide deck for ..."; never "fix the deck export".
+const PPTX_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+)?(?:powerpoint\s+)?(?:slide\s+deck|deck|presentation|slides|pptx)\b|\b(?:as|in|into|to)\s+(?:a\s+)?powerpoint\b|\(\s*(?:pptx|powerpoint|slides)\s*\)|\bslide\s+deck\s+(?:of|for|on|about)\b|^(?:pptx|powerpoint|slide deck)$/i;
 const DOC_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\s+(?:doc|document|file)\b|\b(?:as|into)\s+(?:a\s+)?docx\b|\bin\s+a\s+docx\b|\(\s*docx\s*\)|\bword\s+doc(?:ument)?\s+(?:of|for|with)\b|^(?:docx|word document)$/i;
 
 /** A task asks for a Word document when its title says so ("... as a Word document", "(DOCX)") or it has a "DOCX" or "Word document" label. */
@@ -48,9 +51,9 @@ export function wantsDocument(issue: { title: string; labels?: readonly string[]
 }
 
 /** Which file the task asks for: "pdf", "docx" or null. A PDF ask wins when a title somehow names both. */
-export function documentFormat(issue: { title: string; labels?: readonly string[] }): "pdf" | "xlsx" | "docx" | null {
+export function documentFormat(issue: { title: string; labels?: readonly string[] }): "pdf" | "xlsx" | "pptx" | "docx" | null {
   const said = (re: RegExp) => re.test(issue.title) || (issue.labels ?? []).some((l) => re.test(l.trim()));
-  return said(PDF_WORDS) ? "pdf" : said(XLSX_WORDS) ? "xlsx" : said(DOC_WORDS) ? "docx" : null;
+  return said(PDF_WORDS) ? "pdf" : said(XLSX_WORDS) ? "xlsx" : said(PPTX_WORDS) ? "pptx" : said(DOC_WORDS) ? "docx" : null;
 }
 
 // Per format: renderer, type, the file's first bytes, and how the attachment is described.
@@ -58,9 +61,10 @@ const FORMATS = {
   docx: { mime: DOCX_MIME, magic: "504b0304", label: "Word document", render: renderDocx },
   pdf: { mime: PDF_MIME, magic: "25504446", label: "PDF", render: renderPdf },
   xlsx: { mime: XLSX_MIME, magic: "504b0304", label: "Excel spreadsheet", render: renderXlsx },
+  pptx: { mime: PPTX_MIME, magic: "504b0304", label: "PowerPoint presentation", render: renderPptx },
 } as const;
-const formatOf = (filename: string) => (/\.pdf$/i.test(filename) ? FORMATS.pdf : /\.xlsx$/i.test(filename) ? FORMATS.xlsx : /\.docx$/i.test(filename) ? FORMATS.docx : null);
-const formatOfMime = (mime: DocumentMime) => (mime === PDF_MIME ? FORMATS.pdf : mime === XLSX_MIME ? FORMATS.xlsx : FORMATS.docx);
+const formatOf = (filename: string) => (/\.pdf$/i.test(filename) ? FORMATS.pdf : /\.xlsx$/i.test(filename) ? FORMATS.xlsx : /\.pptx$/i.test(filename) ? FORMATS.pptx : /\.docx$/i.test(filename) ? FORMATS.docx : null);
+const formatOfMime = (mime: DocumentMime) => (mime === PDF_MIME ? FORMATS.pdf : mime === XLSX_MIME ? FORMATS.xlsx : mime === PPTX_MIME ? FORMATS.pptx : FORMATS.docx);
 
 /** Only Linear's private upload host; the API key is never sent anywhere else. */
 export function isLinearUpload(url: unknown): url is string {
@@ -96,7 +100,7 @@ export function linearDocumentCapability(issue: { id: string; identifier: string
     return data;
   }
   async function current(receipt: DocumentReceipt): Promise<Buffer | null> {
-    if (receipt.taskId !== issue.id || ![DOCX_MIME, PDF_MIME, XLSX_MIME].includes(receipt.mime) || formatOf(receipt.filename)?.mime !== receipt.mime || !receipt.url) return null;
+    if (receipt.taskId !== issue.id || ![DOCX_MIME, PDF_MIME, XLSX_MIME, PPTX_MIME].includes(receipt.mime) || formatOf(receipt.filename)?.mime !== receipt.mime || !receipt.url) return null;
     if (asked && receipt.mime !== FORMATS[asked].mime) return null; // a Word receipt never finishes a PDF task, or the reverse
     await checkStop();
     const still = (await ports.attachments(issue.id)).find((a) => a.id === receipt.artifactId && a.url === receipt.url);
@@ -111,7 +115,7 @@ export function linearDocumentCapability(issue: { id: string; identifier: string
       await checkStop();
       const name = input && typeof input === "object" ? (input as { filename?: unknown }).filename : undefined;
       const fmt = typeof name === "string" ? formatOf(name) : null;
-      if (!fmt) throw new Error("Invalid or unsupported document specification: the filename must end in .docx, .pdf or .xlsx");
+      if (!fmt) throw new Error("Invalid or unsupported document specification: the filename must end in .docx, .pdf, .xlsx or .pptx");
       if (asked && fmt !== FORMATS[asked]) throw new Error(`This task asks for ${/^[AEIOU]/.test(FORMATS[asked].label) ? "an" : "a"} ${FORMATS[asked].label}: the filename must end in .${asked}`);
       const f = fmt.render(input);
       if (f.data.length > MAX_DOCUMENT_BYTES) throw new Error("Document too large");

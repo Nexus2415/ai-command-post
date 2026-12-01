@@ -123,7 +123,7 @@ test("the file must be the format the task asked for", async () => {
   await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.docx" }), /asks for a PDF/);
   const wordTask = linearDocumentCapability({ id: "i2", identifier: "ARN-903", title: "Brief as a Word document" }, L.ports);
   await assert.rejects(wordTask.create(spec()), /asks for a Word document/);
-  await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.txt" }), /must end in \.docx, \.pdf or \.xlsx/);
+  await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.txt" }), /must end in \.docx, \.pdf, \.xlsx or \.pptx/);
   assert.equal(L.files.size, 0, "nothing uploaded");
   // A Word file attached to the same task (by any route) never finishes the PDF task.
   const docx = await linearDocumentCapability({ id: "i1", identifier: "ARN-902", title: "Write the brief" }, L.ports).create({ ...spec(), filename: "brief.docx" });
