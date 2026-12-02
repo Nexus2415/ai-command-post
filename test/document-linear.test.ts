@@ -15,7 +15,7 @@ import type { Issue, StateType, TaskStore } from "../src/linear.ts";
 import type { ModelClient } from "../src/providers.ts";
 
 const spec = { filename: "capability-statement.docx", title: "Capability statement", sections: [{ heading: "Core work", paragraphs: ["Synthetic text for a test.", "A < B & C"] }] };
-const ISSUE = { id: "issue-1", identifier: "ARN-900" };
+const ISSUE = { id: "issue-1", identifier: "ARN-900", title: "Write the brief" };
 
 function fakeLinear() {
   const files = new Map<string, Buffer>();

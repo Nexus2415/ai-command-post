@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
-import { renderPdf, PDF_MIME } from "../src/document-pdf.ts";
+import { renderPdf, width, PDF_MIME } from "../src/document-pdf.ts";
 import { documentFormat, linearDocumentCapability, wantsDocument, type LinearAttachment, type LinearFilePorts } from "../src/document-linear.ts";
 
 const spec = (over: object = {}) => ({ filename: "product-brief.pdf", title: "Synthetic product brief", sections: [{ heading: "Findings", paragraphs: ["Demand looks real (synthetic).", "Price: €9 — “printable” planner…"] }], ...over });
@@ -44,6 +44,36 @@ test("long text wraps and flows onto more pages", () => {
   for (const m of s.matchAll(/72 ([\d.]+) Td/g)) assert.ok(Number(m[1]) >= 72 - 0.01, "no line below the bottom margin");
 });
 
+/** Each drawn line as [bold, size, bytes], decoded from its string literal. */
+function lines(s: string) {
+  return [...s.matchAll(/BT \/(F[12]) ([\d.]+) Tf 72 [\d.]+ Td \(((?:[^\\)]|\\.)*)\) Tj ET/g)].map((m) => {
+    const bytes: number[] = [];
+    for (let i = 0; i < m[3]!.length; i++) {
+      const c = m[3]![i]!;
+      if (c !== "\\") { bytes.push(c.charCodeAt(0)); continue; }
+      const oct = /^[0-7]{3}/.exec(m[3]!.slice(i + 1));
+      if (oct) { bytes.push(parseInt(oct[0], 8)); i += 3; } else bytes.push(m[3]!.charCodeAt(++i));
+    }
+    return { bold: m[1] === "F2", size: Number(m[2]), bytes };
+  });
+}
+
+test("every line fits the margins: long words split, wide characters measured", () => {
+  const r = renderPdf(spec({ title: "W".repeat(120), sections: [{ heading: "Æ—".repeat(60), paragraphs: ["x".repeat(900), "— … ™ ".repeat(120), "mmmm ".repeat(200)] }] }));
+  // Widths come from the Adobe metrics: em dash, ellipsis and trademark are a full em; bold letters are wider.
+  for (const b of [0x97, 0x85, 0x99, 198]) assert.equal(width([b], 1000, false), 1000);
+  assert.equal(width([105], 1000, true), 278); // bold "i" (regular is 222)
+  const ls = lines(structure(r.data));
+  assert.ok(ls.length > 20, `lines ${ls.length}`);
+  for (const l of ls) assert.ok(width(l.bytes, l.size, l.bold) <= 612 - 144 + 0.01, `line overruns: ${width(l.bytes, l.size, l.bold)}`);
+  assert.ok(ls.filter((l) => l.bytes.every((b) => b === 120)).length >= 3, "the 900-character word is split over lines");
+});
+
+test("text the built-in font can't show becomes ? instead of a wrong letter", () => {
+  const ls = lines(structure(renderPdf(spec({ sections: [{ heading: "Notes", paragraphs: ["Привет 日本 café"] }] })).data));
+  assert.deepEqual(Buffer.from(ls.at(-1)!.bytes).toString("latin1"), "?????? ?? caf\xe9");
+});
+
 test("same checks as Word: only .pdf names, sizes and the harm check refuse", () => {
   for (const bad of [spec({ filename: "x.docx" }), spec({ filename: "../x.pdf" }), spec({ title: "" }), spec({ sections: [] }), { ...spec(), extra: 1 }]) {
     assert.throws(() => renderPdf(bad), /Invalid or unsupported/);
@@ -51,9 +81,9 @@ test("same checks as Word: only .pdf names, sizes and the harm check refuse", ()
 });
 
 test("which tasks ask for a PDF; mentions of the format don't", () => {
-  for (const t of ["Write the product brief as a PDF", "Product brief (PDF)", "PDF guide for new buyers", "Export it to PDF"]) assert.equal(documentFormat({ title: t }), "pdf", t);
+  for (const t of ["Write the product brief as a PDF", "Product brief (PDF)", "PDF guide for new buyers", "Write the summary in PDF."]) assert.equal(documentFormat({ title: t }), "pdf", t);
   assert.equal(documentFormat({ title: "x", labels: ["PDF"] }), "pdf");
-  for (const t of ["Fix the PDF renderer", "Research PDF libraries", "Write tests for pdf output"]) assert.equal(wantsDocument({ title: t }), false, t);
+  for (const t of ["Fix the PDF renderer", "Research PDF libraries", "Write tests for pdf output", "Crash when saving in PDF mode", "Convert images to PDF"]) assert.equal(wantsDocument({ title: t }), false, t);
   assert.equal(documentFormat({ title: "Capability statement as a Word document" }), "docx");
 });
 
@@ -95,4 +125,7 @@ test("the file must be the format the task asked for", async () => {
   await assert.rejects(wordTask.create(spec()), /asks for a Word document/);
   await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.txt" }), /must end in \.docx or \.pdf/);
   assert.equal(L.files.size, 0, "nothing uploaded");
+  // A Word file attached to the same task (by any route) never finishes the PDF task.
+  const docx = await linearDocumentCapability({ id: "i1", identifier: "ARN-902", title: "Write the brief" }, L.ports).create({ ...spec(), filename: "brief.docx" });
+  assert.equal(await pdfTask.verify(docx), false);
 });

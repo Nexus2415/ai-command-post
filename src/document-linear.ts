@@ -34,7 +34,9 @@ export const MAX_DOCUMENT_BYTES = 300_000;
 // Phrases that ask for a file ("as a Word document", "(DOCX)"), not ones that merely mention the format
 // ("fix the docx renderer"), so an engineering task is never told it must produce a document.
 // ARN-195: the same for a PDF ("as a PDF", "(PDF)", "PDF report for ..."), never "fix the PDF renderer".
-const PDF_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+)?pdf\b|\(\s*pdf\s*\)|\bpdf\s+(?:doc|document|file|report|guide|brief)\s+(?:of|for|with|on|about)\b|^pdf$/i;
+// "as a PDF" / "in PDF" only at the end of the title or a clause, so "Crash when saving in PDF mode" or
+// "Convert images to PDF" (engineering work) never turn into a document task.
+const PDF_WORDS = /\b(?:as|in|into)\s+(?:a\s+)?pdf(?:\s+(?:document|file|format))?\s*(?:[.,;:)!]|$)|\(\s*pdf\s*\)|\bpdf\s+(?:doc|document|file|report|guide|brief)\s+(?:of|for|with|on|about)\b|^pdf$/i;
 const DOC_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\s+(?:doc|document|file)\b|\b(?:as|into)\s+(?:a\s+)?docx\b|\bin\s+a\s+docx\b|\(\s*docx\s*\)|\bword\s+doc(?:ument)?\s+(?:of|for|with)\b|^(?:docx|word document)$/i;
 
 /** A task asks for a Word document when its title says so ("... as a Word document", "(DOCX)") or it has a "DOCX" or "Word document" label. */
@@ -70,9 +72,9 @@ export function isLinearUpload(url: unknown): url is string {
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 const subtitleFor = (label: string, bytes: number, digest: string) => `${label} · ${bytes} bytes · SHA-256 ${digest}`;
 
-export function linearDocumentCapability(issue: { id: string; identifier: string; title?: string; labels?: readonly string[] }, ports: LinearFilePorts, halt?: StopCheck): DocumentCapability {
-  // The format the task asked for, when its title is known; the file must be that format.
-  const asked = issue.title !== undefined ? documentFormat({ title: issue.title, ...(issue.labels ? { labels: issue.labels } : {}) }) : null;
+export function linearDocumentCapability(issue: { id: string; identifier: string; title: string; labels?: readonly string[] }, ports: LinearFilePorts, halt?: StopCheck): DocumentCapability {
+  // The format the task asked for; the file must be that format (when the task names none, either is allowed).
+  const asked = documentFormat(issue);
   const checkStop = async () => {
     const reason = halt ? await halt() : null;
     if (reason) throw new Error(reason);
@@ -91,6 +93,7 @@ export function linearDocumentCapability(issue: { id: string; identifier: string
   }
   async function current(receipt: DocumentReceipt): Promise<Buffer | null> {
     if (receipt.taskId !== issue.id || (receipt.mime !== DOCX_MIME && receipt.mime !== PDF_MIME) || formatOf(receipt.filename)?.mime !== receipt.mime || !receipt.url) return null;
+    if (asked && receipt.mime !== FORMATS[asked].mime) return null; // a Word receipt never finishes a PDF task, or the reverse
     await checkStop();
     const still = (await ports.attachments(issue.id)).find((a) => a.id === receipt.artifactId && a.url === receipt.url);
     if (!still) return null;

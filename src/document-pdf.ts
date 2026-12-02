@@ -9,8 +9,14 @@ import { documentSpec } from "./document-deliverable.ts";
 
 export const PDF_MIME = "application/pdf";
 
-// Helvetica advance widths (1/1000 em) for ASCII 32-126, from the standard Adobe metrics. Other characters use 556.
+// Helvetica and Helvetica-Bold advance widths (1/1000 em) for ASCII 32-126, from the standard Adobe metrics.
 const W = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+const WB = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
+/** Width of a byte above 126: exact for the typographic characters below, else an upper bound for Latin-1 (Æ 1000, æ 889, ¼½¾ 834, the rest at most 778). */
+function highWidth(b: number, bold: boolean): number {
+  const exact: Record<number, number> = { 0x80: 556, 0x82: bold ? 278 : 222, 0x84: bold ? 500 : 333, 0x85: 1000, 0x91: bold ? 278 : 222, 0x92: bold ? 278 : 222, 0x93: bold ? 500 : 333, 0x94: bold ? 500 : 333, 0x95: 350, 0x96: 556, 0x97: 1000, 0x99: 1000 };
+  return exact[b] ?? (b === 198 ? 1000 : b === 230 ? 889 : b >= 188 && b <= 190 ? 834 : 778);
+}
 // Typographic characters the model often writes, mapped to their WinAnsiEncoding bytes; anything else outside
 // Latin-1 becomes "?" rather than a wrong glyph.
 const WIN: Record<string, number> = { "€": 0x80, "‚": 0x82, "„": 0x84, "…": 0x85, "‘": 0x91, "’": 0x92, "“": 0x93, "”": 0x94, "•": 0x95, "–": 0x96, "—": 0x97, "™": 0x99 };
@@ -24,10 +30,10 @@ function winAnsi(s: string): number[] {
   }
   return out;
 }
-/** Width in points; bold is counted 10% wider so a bold line never overruns the margin. */
-function width(bytes: number[], size: number, bold: boolean): number {
-  const units = bytes.reduce((n, b) => n + (b >= 32 && b <= 126 ? W[b - 32]! : 556), 0);
-  return (units * size * (bold ? 1.1 : 1)) / 1000;
+/** Width in points, from the font's own metrics (never under-counted, so a line never overruns the margin). */
+export function width(bytes: number[], size: number, bold: boolean): number {
+  const units = bytes.reduce((n, b) => n + (b >= 32 && b <= 126 ? (bold ? WB : W)[b - 32]! : highWidth(b, bold)), 0);
+  return (units * size) / 1000;
 }
 /** A PDF string literal: ( ) and \ escaped, everything outside printable ASCII as octal. */
 function literal(bytes: number[]): string {
