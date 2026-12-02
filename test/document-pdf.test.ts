@@ -81,9 +81,9 @@ test("same checks as Word: only .pdf names, sizes and the harm check refuse", ()
 });
 
 test("which tasks ask for a PDF; mentions of the format don't", () => {
-  for (const t of ["Write the product brief as a PDF", "Product brief (PDF)", "PDF guide for new buyers", "Write the summary in PDF."]) assert.equal(documentFormat({ title: t }), "pdf", t);
+  for (const t of ["Write the product brief as a PDF", "Product brief (PDF)", "PDF guide for new buyers", "Write the summary in a PDF."]) assert.equal(documentFormat({ title: t }), "pdf", t);
   assert.equal(documentFormat({ title: "x", labels: ["PDF"] }), "pdf");
-  for (const t of ["Fix the PDF renderer", "Research PDF libraries", "Write tests for pdf output", "Crash when saving in PDF mode", "Convert images to PDF"]) assert.equal(wantsDocument({ title: t }), false, t);
+  for (const t of ["Fix the PDF renderer", "Research PDF libraries", "Write tests for pdf output", "Crash when saving in PDF mode", "Convert images to PDF", "Crash when saving in PDF format", "Looks wrong in PDF"]) assert.equal(wantsDocument({ title: t }), false, t);
   assert.equal(documentFormat({ title: "Capability statement as a Word document" }), "docx");
 });
 

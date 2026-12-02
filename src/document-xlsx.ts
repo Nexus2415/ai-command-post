@@ -26,6 +26,7 @@ const TOKEN = /\s+|[A-Z]{1,3}[1-9]\d{0,4}(?::[A-Z]{1,3}[1-9]\d{0,4})?(?![A-Z(\d]
 /** A formula is safe when it is made only of the allowed pieces and every function is on the list. */
 export function safeFormula(f: unknown): f is string {
   if (typeof f !== "string" || !f.trim() || f.length > XLSX_LIMITS.formulaChars || f.startsWith("=")) return false;
+  if (/[\u0000-\u001f\u007f\ufffe\uffff\ud800-\udfff]/.test(f)) return false; // control or non-characters would make invalid XML
   TOKEN.lastIndex = 0;
   let depth = 0;
   while (TOKEN.lastIndex < f.length) {

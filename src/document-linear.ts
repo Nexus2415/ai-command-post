@@ -36,13 +36,14 @@ export const MAX_DOCUMENT_BYTES = 300_000;
 // Phrases that ask for a file ("as a Word document", "(DOCX)"), not ones that merely mention the format
 // ("fix the docx renderer"), so an engineering task is never told it must produce a document.
 // ARN-195: the same for a PDF ("as a PDF", "(PDF)", "PDF report for ..."), never "fix the PDF renderer".
-// "as a PDF" / "in PDF" only at the end of the title or a clause, so "Crash when saving in PDF mode" or
-// "Convert images to PDF" (engineering work) never turn into a document task.
-const PDF_WORDS = /\b(?:as|in|into)\s+(?:a\s+)?pdf(?:\s+(?:document|file|format))?\s*(?:[.,;:)!]|$)|\(\s*pdf\s*\)|\bpdf\s+(?:doc|document|file|report|guide|brief)\s+(?:of|for|with|on|about)\b|^pdf$/i;
+// PDF, Excel and PowerPoint asks count only as "as a X", "into a X" or "in a X" at the end of the title or a clause,
+// so engineering titles ("Crash when saving in PDF mode", "Fix crash when exporting to Excel", "Opens wrong in
+// PowerPoint") never turn into a document task.
+const PDF_WORDS = /\b(?:(?:as|into)\s+(?:a\s+)?|in\s+a\s+)pdf(?:\s+(?:document|file|format))?\s*(?:[.,;:)!]|$)|\(\s*pdf\s*\)|\bpdf\s+(?:doc|document|file|report|guide|brief)\s+(?:of|for|with|on|about)\b|^pdf$/i;
 // Excel: "as a spreadsheet", "as an Excel workbook", "(XLSX)", "spreadsheet of ..."; never "fix the spreadsheet export".
-const XLSX_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?(?:excel\s+)?(?:spreadsheet|workbook|xlsx)\b|\b(?:as|in|into|to)\s+(?:an\s+)?excel(?:\s+file)?\b|\(\s*(?:xlsx|excel)\s*\)|\b(?:excel\s+)?spreadsheet\s+(?:of|for|with|tracking|comparing)\b|^(?:xlsx|excel|spreadsheet)$/i;
+const XLSX_WORDS = /\b(?:(?:as|into)\s+(?:an?\s+)?|in\s+an?\s+)(?:excel\s+)?(?:spreadsheet|workbook|xlsx|excel)(?:\s+file)?\s*(?:[.,;:)!]|$)|\(\s*(?:xlsx|excel)\s*\)|\b(?:excel\s+)?spreadsheet\s+(?:of|for|with|tracking|comparing)\b|^(?:xlsx|excel|spreadsheet)$/i;
 // PowerPoint: "as a slide deck", "as a PowerPoint presentation", "(PPTX)", "slide deck for ..."; never "fix the deck export".
-const PPTX_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+)?(?:powerpoint\s+)?(?:slide\s+deck|deck|presentation|slides|pptx)\b|\b(?:as|in|into|to)\s+(?:a\s+)?powerpoint\b|\(\s*(?:pptx|powerpoint|slides)\s*\)|\bslide\s+deck\s+(?:of|for|on|about)\b|^(?:pptx|powerpoint|slide deck)$/i;
+const PPTX_WORDS = /\b(?:(?:as|into)\s+(?:an?\s+)?|in\s+an?\s+)(?:powerpoint\s+)?(?:slide\s+deck|deck|presentation|slides|pptx|powerpoint)(?:\s+file)?\s*(?:[.,;:)!]|$)|\(\s*(?:pptx|powerpoint|slides)\s*\)|\bslide\s+deck\s+(?:of|for|on|about)\b|^(?:pptx|powerpoint|slide deck)$/i;
 const DOC_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\s+(?:doc|document|file)\b|\b(?:as|into)\s+(?:a\s+)?docx\b|\bin\s+a\s+docx\b|\(\s*docx\s*\)|\bword\s+doc(?:ument)?\s+(?:of|for|with)\b|^(?:docx|word document)$/i;
 
 /** A task asks for a Word document when its title says so ("... as a Word document", "(DOCX)") or it has a "DOCX" or "Word document" label. */
@@ -50,10 +51,10 @@ export function wantsDocument(issue: { title: string; labels?: readonly string[]
   return documentFormat(issue) !== null;
 }
 
-/** Which file the task asks for: "pdf", "docx" or null. A PDF ask wins when a title somehow names both. */
+/** Which file the task asks for, or null. When a title somehow names two, PDF wins, then Word (as before ARN-197). */
 export function documentFormat(issue: { title: string; labels?: readonly string[] }): "pdf" | "xlsx" | "pptx" | "docx" | null {
   const said = (re: RegExp) => re.test(issue.title) || (issue.labels ?? []).some((l) => re.test(l.trim()));
-  return said(PDF_WORDS) ? "pdf" : said(XLSX_WORDS) ? "xlsx" : said(PPTX_WORDS) ? "pptx" : said(DOC_WORDS) ? "docx" : null;
+  return said(PDF_WORDS) ? "pdf" : said(DOC_WORDS) ? "docx" : said(XLSX_WORDS) ? "xlsx" : said(PPTX_WORDS) ? "pptx" : null;
 }
 
 // Per format: renderer, type, the file's first bytes, and how the attachment is described.
