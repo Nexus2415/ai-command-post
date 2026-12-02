@@ -23,8 +23,8 @@ export interface Rate {
 }
 
 export const DEFAULT_RATES: Record<AgentKey, Rate> = {
-  // Anthropic cache reads are billed at 0.1x input and 5-minute cache writes at 1.25x (Anthropic pricing page).
-  claude: { inputPerM: 2, outputPerM: 10, cacheReadPerM: 0.2, cacheWritePerM: 2.5, freeTier: false },
+  // Sonnet 5.5 (the default): cache reads $0.10 per million (0.05x input), 5-minute cache writes 1.25x (Anthropic pricing).
+  claude: { inputPerM: 2, outputPerM: 10, cacheReadPerM: 0.1, cacheWritePerM: 2.5, freeTier: false },
   chatgpt: { inputPerM: 0.25, outputPerM: 2, freeTier: false },
   gemini: { inputPerM: 0, outputPerM: 0, freeTier: true },
   perplexity: { inputPerM: 1, outputPerM: 1, perRequestUsd: 0.012, freeTier: false },

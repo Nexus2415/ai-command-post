@@ -320,6 +320,30 @@ async function writeFiles(env: ToolEnv, repo: string, branch: string, files: { p
 export const CHECK_WAIT_MS = 240_000;
 const CHECK_POLL_MS = 15_000;
 /** A check that actually ran: still going, or finished as anything but skipped/neutral. */
+/**
+ * ARN-205: the facts the engine checks before a review spends a model call (src/review-loop.ts precheck). One look,
+ * no waiting: checks that haven't settled are "pending" and the Inspector waits for them itself.
+ */
+export async function reviewFacts(env: ToolEnv, repo: string, n: number): Promise<import("./review-loop.ts").ReviewFacts> {
+  // The same allow-list every GitHub tool call passes (src/policy.ts): the engine reads no other repository.
+  if (!env.policy.allowedRepos.includes(repo)) throw new Error(`${repo} is not an allowed repository`);
+  const pr = await gh(env, `/repos/${repo}/pulls/${n}`);
+  const headSha = String(pr.head?.sha ?? "");
+  if (!/^[0-9a-f]{40}$/.test(headSha)) throw new Error("Pull request head commit unknown");
+  const files: string[] = [];
+  for (let page = 1; page <= 3; page++) {
+    const batch = await gh(env, `/repos/${repo}/pulls/${n}/files?per_page=100&page=${page}`);
+    if (!Array.isArray(batch)) throw new Error("GitHub did not return the pull request's files");
+    files.push(...batch.map((f: any) => String(f.filename)));
+    if (batch.length < 100) break;
+  }
+  const runs: any[] = (await gh(env, `/repos/${repo}/commits/${headSha}/check-runs?per_page=50`)).check_runs ?? [];
+  const bad = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+  const failing = runs.filter((r) => r.status === "completed" && bad.has(r.conclusion)).map((r) => String(r.name));
+  const settled = runs.some(isRealCheck) && runs.every((r) => r.status === "completed");
+  return { open: pr.state === "open" && !pr.merged, headSha, files, checks: failing.length ? "failed" : settled ? "passed" : "pending", failing };
+}
+
 const isRealCheck = (r: any) => r.status !== "completed" || (r.conclusion !== "skipped" && r.conclusion !== "neutral");
 const FAIL_LINE = /not ok|error|fail|✖|assert/i;
 
@@ -450,15 +474,34 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
     if (!Number.isInteger(n) || n < 1) throw new Error('"pr" must be a pull request number');
     const from = input["from"] === undefined ? 1 : Number(input["from"]);
     if (!Number.isInteger(from) || from < 1) throw new Error('"from" must be a file number, 1 or more');
+    const since = input["since"] === undefined ? null : String(input["since"]);
+    if (since !== null && !/^[0-9a-f]{40}$/.test(since)) throw new Error('"since" must be a full 40-character commit SHA');
     const pr = await gh(env, `/repos/${repo}/pulls/${n}`);
-    const files: any[] = [];
-    for (let page = 1; page <= 3; page++) {
-      const batch = await gh(env, `/repos/${repo}/pulls/${n}/files?per_page=100&page=${page}`);
-      if (!Array.isArray(batch)) throw new Error("GitHub did not return the pull request's files");
-      files.push(...batch);
-      if (batch.length < 100) break;
+    const headSha = String(pr.head?.sha ?? "");
+    // ARN-205: a re-review reads only the commits after the head the last round read. That is safe only when the
+    // branch simply moved forward: a rebase, a force-push or a merged-in base would hide or mix in other changes, so
+    // any of those falls back to the full pull request, and the reply says so.
+    let files: any[] = [];
+    let scope = "";
+    if (since !== null) {
+      // A commit GitHub no longer has (force-pushed away) can't be compared: that is a full review too.
+      const cmp = await gh(env, `/repos/${repo}/compare/${since}...${headSha}`).catch(() => ({ status: "unknown" }));
+      const merges = (cmp.commits ?? []).some((c: any) => (c.parents ?? []).length > 1);
+      if (cmp.status === "ahead" && !merges && Array.isArray(cmp.files) && cmp.files.length < 300) {
+        files = cmp.files;
+        scope = ` · only the ${cmp.ahead_by} commit(s) since ${since.slice(0, 7)}`;
+      } else scope = ` · FULL REVIEW NEEDED: the branch was ${cmp.status === "identical" ? "not changed" : merges ? "merged with another branch" : "rebased or force-pushed"} since ${since.slice(0, 7)}, so this is the whole pull request`;
     }
-    const head = `PR #${n} "${String(pr.title ?? "").slice(0, 200)}" · branch ${String(pr.head?.ref ?? "?")} at ${String(pr.head?.sha ?? "").slice(0, 7)} · ${files.length} file(s) changed`;
+    if (!scope || scope.includes("FULL REVIEW")) {
+      files = [];
+      for (let page = 1; page <= 3; page++) {
+        const batch = await gh(env, `/repos/${repo}/pulls/${n}/files?per_page=100&page=${page}`);
+        if (!Array.isArray(batch)) throw new Error("GitHub did not return the pull request's files");
+        files.push(...batch);
+        if (batch.length < 100) break;
+      }
+    }
+    const head = `PR #${n} "${String(pr.title ?? "").slice(0, 200)}" · branch ${String(pr.head?.ref ?? "?")} at ${headSha.slice(0, 7)} · ${files.length} file(s) changed${scope}`;
     const list = files.map((f, i) => `${i + 1}. ${f.filename} (${f.status}, +${f.additions} -${f.deletions})`).join("\n");
     let out = `${head}\n${list}\n`;
     const budget = MAX_OUTPUT - 400;
@@ -470,7 +513,7 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
       if (out.length + block.length > budget && i > from - 1) { next = i + 1; break; }
       out += block.slice(0, budget - out.length);
     }
-    return next ? `${out}\n[More: call github.pr_diff with "from": ${next} for files ${next}-${files.length}.]` : out;
+    return next ? `${out}\n[More: call github.pr_diff with "from": ${next}${since && !scope.includes("FULL REVIEW") ? ` and the same "since"` : ""} for files ${next}-${files.length}.]` : out;
   },
   async "github.pr_checks"(input, env) {
     const repo = str(input, "repo");
@@ -584,7 +627,7 @@ export const TOOL_DOCS: Record<string, string> = {
   "github.search_issues": '{"repo":"owner/name","query":"text"} — search issues and PRs',
   "github.open_pull_request":
     '{"repo":"owner/name","branch":"acp/short-name","title":"...","body":"...","files":[{"path":"new/or/small.ts","content":"full file content"},{"path":"existing/big.ts","edits":[{"find":"exact existing text, unique in the file","replace":"new text"}]}]} — open a DRAFT pull request; never merges. Prefer edits for existing files: each find must match the current file exactly once',
-  "github.pr_diff": '{"repo":"owner/name","pr":123,"from?":1} — list every file a pull request changes and show their diffs (starting at file "from"); read-only. Start a review here',
+  "github.pr_diff": '{"repo":"owner/name","pr":123,"from?":1,"since?":"<commit sha>"} — list every file a pull request changes and show their diffs (starting at file "from"); with "since", only what changed after that commit; read-only. Start a review here',
   "github.pr_checks": '{"repo":"owner/name","pr":123} — wait (up to 4 minutes) for a pull request\'s checks and report each result, with failing log lines',
   "github.update_pull_request":
     '{"repo":"owner/name","branch":"acp/short-name","message":"one-line commit message","files":[same shape as open_pull_request]} — push a fix to a PR you opened in this task; edits apply to the branch as it is now',
