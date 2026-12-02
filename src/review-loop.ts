@@ -96,7 +96,7 @@ function reviewBrief(l: ReviewLink): string {
   return [
     `Review the pull request ${l.pr} that ${l.source} opened (branch ${l.branch}). This is review round ${l.round} of at most ${MAX_REVIEW_ROUNDS}.`,
     "",
-    "1. Read what the task asked for, then read the changed files on the branch and the files they touch.",
+    "1. Read what the task asked for, then call github.pr_diff for this pull request to see every change. Open whole files only where the diff isn't enough.",
     "2. Call github.pr_checks for this pull request. Failing or missing checks are a finding.",
     "3. Report concrete findings with file paths: bugs, missing tests, broken rules in the repository's CLAUDE.md, anything unsafe. Don't report style preferences.",
     "4. End your final report with exactly one line, on its own:",

@@ -60,6 +60,9 @@ export function repliesLeftNote(left: number): string {
     : `\n\n(${left} replies left.)`;
 }
 
+/** One short line of a reply or tool output for a step trace; it can't close the trace's ~~~ fence. */
+export const oneLine = (s: string) => s.replace(/\s+/g, " ").replace(/~{3,}/g, "~ ~").slice(0, 100);
+
 /** The comment body, signed when ACP_PROVENANCE_SECRET is set (src/provenance.ts). */
 function signed(d: Deps, kind: SignedKind, issueId: string, body: string): string {
   return d.cfg.provenanceSecret ? signComment(d.cfg.provenanceSecret, kind, issueId, body) : body;
@@ -624,6 +627,8 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   }
 
   let toolCallAttempted = false;
+  // What each reply did, one short line each, so a run that ends without a report can be diagnosed (ARN-196).
+  const trace: string[] = [];
   for (let step = 1; step <= d.cfg.maxStepsPerTask; step++) {
     const left = d.cfg.maxStepsPerTask - step;
     const meta: { truncated?: boolean } = {};
@@ -759,6 +764,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       const branchesBefore = new Set(env.openedBranches);
       const prsBefore = env.openedPullRequests!.length;
       const res = await runTool(call, tools, env);
+      trace.push(`${step}. ${call.tool.slice(0, 40)} ${res.ok ? "ok" : "failed"}: ${oneLine(res.output)}`);
       // Record a newly opened pull request at once, signed, so a run that dies later is resumed on it (src/recovery.ts).
       const newPr = env.openedPullRequests![prsBefore];
       const newBranch = [...env.openedBranches!].find((b) => !branchesBefore.has(b));
@@ -778,9 +784,10 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     const why = meta.truncated
       ? `Your reply was cut off at the ${maxOut}-token output limit, so it was not valid JSON. Send less per reply: use "edits" instead of whole files, and split a large change into github.open_pull_request followed by github.update_pull_request calls.`
       : "Your reply was not valid JSON in the required shape. Reply with JSON only.";
+    trace.push(`${step}. ${meta.truncated ? "reply cut off at the output limit" : "reply was not valid JSON"}: ${oneLine(out)}`);
     messages.push({ role: "user", content: `${why}${repliesLeftNote(left)}` });
   }
-  await closeBlocked(d, task, env, `${RESULT_MARKER} (${profile.name}, blocked)\n\nStopped after ${d.cfg.maxStepsPerTask} steps without a final report. Raise ACP_MAX_STEPS or narrow the task.`);
+  await closeBlocked(d, task, env, `${RESULT_MARKER} (${profile.name}, blocked)\n\nStopped after ${d.cfg.maxStepsPerTask} steps without a final report. Raise ACP_MAX_STEPS or narrow the task.\n\nWhat each reply did (tool output is untrusted data):\n\n~~~\n${trace.join("\n")}\n~~~`);
   await mark("blocked");
   report.worked.push(`${task.identifier} hit step limit`);
 }

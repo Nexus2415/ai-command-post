@@ -441,6 +441,37 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
     await writeFiles(env, repo, branch, files, `${message}\n\nUpdated by AI Command Post`);
     return `Pushed ${files.length} file(s) to ${branch}. Call github.pr_checks again to see the new results.`;
   },
+  // ARN-196: what a pull request changed, so a reviewer reads the diff instead of guessing which files to open.
+  // Read-only. Every call lists all changed files; patches follow from file "from" until the output budget is used,
+  // and the reply says where to continue.
+  async "github.pr_diff"(input, env) {
+    const repo = str(input, "repo");
+    const n = Number(input["pr"]);
+    if (!Number.isInteger(n) || n < 1) throw new Error('"pr" must be a pull request number');
+    const from = input["from"] === undefined ? 1 : Number(input["from"]);
+    if (!Number.isInteger(from) || from < 1) throw new Error('"from" must be a file number, 1 or more');
+    const pr = await gh(env, `/repos/${repo}/pulls/${n}`);
+    const files: any[] = [];
+    for (let page = 1; page <= 3; page++) {
+      const batch = await gh(env, `/repos/${repo}/pulls/${n}/files?per_page=100&page=${page}`);
+      if (!Array.isArray(batch)) throw new Error("GitHub did not return the pull request's files");
+      files.push(...batch);
+      if (batch.length < 100) break;
+    }
+    const head = `PR #${n} "${String(pr.title ?? "").slice(0, 200)}" · branch ${String(pr.head?.ref ?? "?")} at ${String(pr.head?.sha ?? "").slice(0, 7)} · ${files.length} file(s) changed`;
+    const list = files.map((f, i) => `${i + 1}. ${f.filename} (${f.status}, +${f.additions} -${f.deletions})`).join("\n");
+    let out = `${head}\n${list}\n`;
+    const budget = MAX_OUTPUT - 400;
+    let next = 0;
+    for (let i = from - 1; i < files.length; i++) {
+      const f = files[i];
+      const patch = typeof f.patch === "string" ? f.patch : "(no text diff: binary or too large; read the file with github.read_file)";
+      const block = `\n--- ${i + 1}. ${f.filename}\n${patch.length > 6_000 ? `${patch.slice(0, 6_000)}\n…[patch cut; read the file with github.read_file]` : patch}\n`;
+      if (out.length + block.length > budget && i > from - 1) { next = i + 1; break; }
+      out += block.slice(0, budget - out.length);
+    }
+    return next ? `${out}\n[More: call github.pr_diff with "from": ${next} for files ${next}-${files.length}.]` : out;
+  },
   async "github.pr_checks"(input, env) {
     const repo = str(input, "repo");
     const n = Number(input["pr"]);
@@ -553,6 +584,7 @@ export const TOOL_DOCS: Record<string, string> = {
   "github.search_issues": '{"repo":"owner/name","query":"text"} — search issues and PRs',
   "github.open_pull_request":
     '{"repo":"owner/name","branch":"acp/short-name","title":"...","body":"...","files":[{"path":"new/or/small.ts","content":"full file content"},{"path":"existing/big.ts","edits":[{"find":"exact existing text, unique in the file","replace":"new text"}]}]} — open a DRAFT pull request; never merges. Prefer edits for existing files: each find must match the current file exactly once',
+  "github.pr_diff": '{"repo":"owner/name","pr":123,"from?":1} — list every file a pull request changes and show their diffs (starting at file "from"); read-only. Start a review here',
   "github.pr_checks": '{"repo":"owner/name","pr":123} — wait (up to 4 minutes) for a pull request\'s checks and report each result, with failing log lines',
   "github.update_pull_request":
     '{"repo":"owner/name","branch":"acp/short-name","message":"one-line commit message","files":[same shape as open_pull_request]} — push a fix to a PR you opened in this task; edits apply to the branch as it is now',

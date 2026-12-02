@@ -97,6 +97,16 @@ test("goal caps: cheap defaults, read from variables, and clamped to hard ceilin
   assert.throws(() => loadConfig({ ACP_GOAL_MAX_TASKS: "-1" }));
 });
 
+test("a task that runs out of replies says what each reply did (ARN-196)", async () => {
+  const store = new MemoryStore();
+  const t = store.add({ title: "[ChatGPT] Review something" });
+  const chatgpt = scripted(["thinking out loud ~~~ not json", JSON.stringify({ tool: "github.merge", input: {} }), "still not json"]);
+  const r = await tick(deps(store, { chatgpt }, { ACP_MAX_STEPS: "3" }));
+  assert.deepEqual(r.worked, ["T-1 hit step limit"]);
+  const result = store.bodies(t.id).find((b) => b.includes("Stopped after 3 steps"))!;
+  assert.match(result, /What each reply did \(tool output is untrusted data\):\n\n~~~\n1\. reply was not valid JSON: thinking out loud ~ ~ not json\n2\. github\.merge failed: .+\n3\. reply was not valid JSON: still not json\n~~~/);
+});
+
 test("only a top-level [Goal] issue is a goal; a step can't become one", () => {
   assert.equal(isGoal({ title: "[Goal] Build City", parentId: null }), true);
   assert.equal(isGoal({ title: "  [goal] lower case", parentId: null }), true);
