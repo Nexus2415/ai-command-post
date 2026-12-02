@@ -65,7 +65,7 @@ export const ROSTER: readonly RosterAgent[] = Object.freeze([
     tools: ["github.read_file", "github.read_files", "github.list_tree", "github.search_issues", "github.open_pull_request", "github.update_pull_request", "github.pr_diff", "github.pr_checks", "linear.comment"],
   },
   {
-    id: "inspector", name: "Inspector", section: "systems", runsOn: "claude", monthlyCapUsd: 12,
+    id: "inspector", name: "Inspector", section: "systems", runsOn: "claude", monthlyCapUsd: 16,
     role: "Independently checks other agents' work: reads the code and test results, and reports what is wrong. Never writes code.",
     tools: ["github.read_file", "github.read_files", "github.list_tree", "github.pr_diff", "github.pr_checks", "vercel.list_deployments", "vercel.deployment_status", "linear.comment"],
   },
@@ -75,12 +75,12 @@ export const ROSTER: readonly RosterAgent[] = Object.freeze([
     tools: ["document.create", "firecrawl.scrape", "linear.comment"],
   },
   {
-    id: "researcher", name: "Researcher", section: "material", runsOn: "claude", monthlyCapUsd: 4,
+    id: "researcher", name: "Researcher", section: "material", runsOn: "claude", monthlyCapUsd: 2,
     role: "Researches markets, competitors and opportunities from public pages the task names, with sources.",
     tools: ["firecrawl.scrape", "linear.comment"],
   },
   {
-    id: "quartermaster", name: "Quartermaster", section: "material", runsOn: "claude", monthlyCapUsd: 4,
+    id: "quartermaster", name: "Quartermaster", section: "material", runsOn: "claude", monthlyCapUsd: 2,
     role: "Keeps the books: reports spend against caps and keeps records of what was produced and where it lives.",
     tools: ["vercel.list_deployments", "vercel.deployment_status", "linear.comment"],
   },
