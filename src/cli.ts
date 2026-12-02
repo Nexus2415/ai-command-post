@@ -95,7 +95,7 @@ async function main() {
       firecrawlKey: cfg.keys.firecrawl,
       vercelToken: cfg.keys.vercel,
       dryRun: cfg.dryRun,
-      // A task that asks for a Word document gets document.create; the file is attached to that Linear task (ARN-169).
+      // A task that asks for a Word document or a PDF gets document.create; the file is attached to that Linear task (ARN-169).
       ...(!cfg.dryRun && wantsDocument(issue) ? { document: linearDocumentCapability(issue, real, halt ?? undefined) } : {}),
       policy: { allowPullRequests: cfg.allowPullRequests, allowedRepos: cfg.githubRepos },
       comment: (body) => store.comment(issue.id, body),
