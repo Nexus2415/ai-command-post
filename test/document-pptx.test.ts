@@ -33,7 +33,7 @@ test("refuses bad names, sizes and shapes", () => {
 
 test("which tasks ask for a deck", () => {
   for (const t of ["Summarize the research as a slide deck", "Pitch as a PowerPoint presentation", "Results (PPTX)", "Slide deck for the owner"]) assert.equal(documentFormat({ title: t }), "pptx", t);
-  for (const t of ["Fix the deck export", "Research presentation tools", "Fix crash in presentation mode", "Bug in slides renderer", "Opens wrong in PowerPoint"]) assert.equal(documentFormat({ title: t }), null, t);
+  for (const t of ["Fix the deck export", "Research presentation tools", "Fix crash in presentation mode", "Bug in slides renderer", "Opens wrong in PowerPoint", "Fix the slide deck for mobile"]) assert.equal(documentFormat({ title: t }), null, t);
 });
 
 test("a deck task gets its file attached and verified by read-back", async () => {

@@ -41,9 +41,9 @@ export const MAX_DOCUMENT_BYTES = 300_000;
 // PowerPoint") never turn into a document task.
 const PDF_WORDS = /\b(?:(?:as|into)\s+(?:a\s+)?|in\s+a\s+)pdf(?:\s+(?:document|file|format))?\s*(?:[.,;:)!]|$)|\(\s*pdf\s*\)|\bpdf\s+(?:doc|document|file|report|guide|brief)\s+(?:of|for|with|on|about)\b|^pdf$/i;
 // Excel: "as a spreadsheet", "as an Excel workbook", "(XLSX)", "spreadsheet of ..."; never "fix the spreadsheet export".
-const XLSX_WORDS = /\b(?:(?:as|into)\s+(?:an?\s+)?|in\s+an?\s+)(?:excel\s+)?(?:spreadsheet|workbook|xlsx|excel)(?:\s+file)?\s*(?:[.,;:)!]|$)|\(\s*(?:xlsx|excel)\s*\)|\b(?:excel\s+)?spreadsheet\s+(?:of|for|with|tracking|comparing)\b|^(?:xlsx|excel|spreadsheet)$/i;
+const XLSX_WORDS = /\b(?:(?:as|into)\s+(?:an?\s+)?|in\s+an?\s+)(?:excel\s+)?(?:spreadsheet|workbook|xlsx|excel)(?:\s+file)?\s*(?:[.,;:)!]|$)|\(\s*(?:xlsx|excel)\s*\)|^(?:excel\s+)?spreadsheet\s+(?:of|for|tracking|comparing)\b|^(?:xlsx|excel|spreadsheet)$/i;
 // PowerPoint: "as a slide deck", "as a PowerPoint presentation", "(PPTX)", "slide deck for ..."; never "fix the deck export".
-const PPTX_WORDS = /\b(?:(?:as|into)\s+(?:an?\s+)?|in\s+an?\s+)(?:powerpoint\s+)?(?:slide\s+deck|deck|presentation|slides|pptx|powerpoint)(?:\s+file)?\s*(?:[.,;:)!]|$)|\(\s*(?:pptx|powerpoint|slides)\s*\)|\bslide\s+deck\s+(?:of|for|on|about)\b|^(?:pptx|powerpoint|slide deck)$/i;
+const PPTX_WORDS = /\b(?:(?:as|into)\s+(?:an?\s+)?|in\s+an?\s+)(?:powerpoint\s+)?(?:slide\s+deck|deck|presentation|slides|pptx|powerpoint)(?:\s+file)?\s*(?:[.,;:)!]|$)|\(\s*(?:pptx|powerpoint|slides)\s*\)|^slide\s+deck\s+(?:of|for|on|about)\b|^(?:pptx|powerpoint|slide deck)$/i;
 const DOC_WORDS = /\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\s+(?:doc|document|file)\b|\b(?:as|into)\s+(?:a\s+)?docx\b|\bin\s+a\s+docx\b|\(\s*docx\s*\)|\bword\s+doc(?:ument)?\s+(?:of|for|with)\b|^(?:docx|word document)$/i;
 
 /** A task asks for a Word document when its title says so ("... as a Word document", "(DOCX)") or it has a "DOCX" or "Word document" label. */

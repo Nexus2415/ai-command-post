@@ -39,7 +39,7 @@ test("column letters", () => assert.deepEqual([0, 25, 26, 29, 701, 702].map(colu
 
 test("formulas: only cell maths and the listed functions; nothing that reaches outside the workbook", () => {
   for (const ok of ["SUM(B2:B5)", "ROUND(AVERAGE(B2:B9),2)", "B2*1.08-C2", 'IF(AND(B2>0,C2<>0),"yes","no")', "MAX(A1:A3)/COUNT(A1:A3)"]) assert.equal(safeFormula(ok), true, ok);
-  for (const bad of ["=SUM(A1)", "WEBSERVICE(\"http://x\")", "HYPERLINK(\"http://x\",\"x\")", "INDIRECT(A1)", "cmd|' /C calc'!A0", "Sheet2!A1", "SUM(A1", "SUM(A1))", "[book.xlsx]S!A1", "A1:B", "", "x".repeat(201), "IF(A1>0,\"a\u0000b\",\"c\")", "SUM(A1)\u0001", "IF(A1>0,\"\uffff\",\"\")", "SUM(A1)\t+1"]) assert.equal(safeFormula(bad), false, bad);
+  for (const bad of ["=SUM(A1)", "WEBSERVICE(\"http://x\")", "HYPERLINK(\"http://x\",\"x\")", "INDIRECT(A1)", "cmd|' /C calc'!A0", "Sheet2!A1", "SUM(A1", "SUM(A1))", "[book.xlsx]S!A1", "A1:B", "", "x".repeat(201), "IF(A1>0,\"a\u0000b\",\"c\")", "SUM(A1)\u0001", "IF(A1>0,\"\uffff\",\"\")", "SUM(A1)\t+1", "SUM(A1)\u007f", "IF(A1>0,\"\ufffe\",\"\")", "IF(A1>0,\"\ud800\",\"\")", "IF(A1>0,\"\udc00\",\"\")"]) assert.equal(safeFormula(bad), false, bad);
 });
 
 test("refuses bad names, sizes, cell types and unsafe formulas", () => {
@@ -55,7 +55,7 @@ test("refuses bad names, sizes, cell types and unsafe formulas", () => {
 test("which tasks ask for a spreadsheet", () => {
   for (const t of ["Put the cost comparison in a spreadsheet", "Product ideas as an Excel workbook", "Price list (XLSX)", "Spreadsheet comparing three marketplaces"]) assert.equal(documentFormat({ title: t }), "xlsx", t);
   assert.equal(documentFormat({ title: "Summarize the data in a spreadsheet as a Word document" }), "docx", "Word asks keep their meaning");
-  for (const t of ["Fix the spreadsheet export", "Research spreadsheet tools", "Fix crash when exporting to Excel", "Crash in Excel export", "Formulas wrong in spreadsheet export", "Opens wrong in Excel"]) assert.equal(documentFormat({ title: t }), null, t);
+  for (const t of ["Fix the spreadsheet export", "Research spreadsheet tools", "Fix crash when exporting to Excel", "Crash in Excel export", "Formulas wrong in spreadsheet export", "Opens wrong in Excel", "Spreadsheet with merged cells fails to import", "Fix the spreadsheet for invoices"]) assert.equal(documentFormat({ title: t }), null, t);
 });
 
 test("an Excel task gets its workbook attached and verified by read-back; other formats refused", async () => {
