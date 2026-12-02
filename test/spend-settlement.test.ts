@@ -123,3 +123,9 @@ test("on: calls recorded while it was off count at their reported cost from the 
   assert.equal(r6(on.memberSpentUsd("engineer")), 0.23);
   assert.equal(on.capUsd, 50);
 });
+
+test("the engine workflow passes the owner's real-cost setting to the engine, off by default (ARN-206)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const yml = readFileSync(new URL("../.github/workflows/engine.yml", import.meta.url), "utf8");
+  assert.match(yml, /^\s+ACP_SETTLE_ACTUAL_USAGE: \$\{\{ vars\.ACP_SETTLE_ACTUAL_USAGE \|\| 'false' \}\}$/m);
+});
