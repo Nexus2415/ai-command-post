@@ -81,9 +81,9 @@ test("same checks as Word: only .pdf names, sizes and the harm check refuse", ()
 });
 
 test("which tasks ask for a PDF; mentions of the format don't", () => {
-  for (const t of ["Write the product brief as a PDF", "Product brief (PDF)", "PDF guide for new buyers", "Write the summary in PDF."]) assert.equal(documentFormat({ title: t }), "pdf", t);
+  for (const t of ["Write the product brief as a PDF", "Product brief (PDF)", "PDF guide for new buyers", "Write the summary in a PDF."]) assert.equal(documentFormat({ title: t }), "pdf", t);
   assert.equal(documentFormat({ title: "x", labels: ["PDF"] }), "pdf");
-  for (const t of ["Fix the PDF renderer", "Research PDF libraries", "Write tests for pdf output", "Crash when saving in PDF mode", "Convert images to PDF"]) assert.equal(wantsDocument({ title: t }), false, t);
+  for (const t of ["Fix the PDF renderer", "Research PDF libraries", "Write tests for pdf output", "Crash when saving in PDF mode", "Convert images to PDF", "Crash when saving in PDF format", "Looks wrong in PDF"]) assert.equal(wantsDocument({ title: t }), false, t);
   assert.equal(documentFormat({ title: "Capability statement as a Word document" }), "docx");
 });
 
@@ -123,7 +123,7 @@ test("the file must be the format the task asked for", async () => {
   await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.docx" }), /asks for a PDF/);
   const wordTask = linearDocumentCapability({ id: "i2", identifier: "ARN-903", title: "Brief as a Word document" }, L.ports);
   await assert.rejects(wordTask.create(spec()), /asks for a Word document/);
-  await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.txt" }), /must end in \.docx or \.pdf/);
+  await assert.rejects(pdfTask.create({ ...spec(), filename: "brief.txt" }), /must end in \.docx, \.pdf, \.xlsx or \.pptx/);
   assert.equal(L.files.size, 0, "nothing uploaded");
   // A Word file attached to the same task (by any route) never finishes the PDF task.
   const docx = await linearDocumentCapability({ id: "i1", identifier: "ARN-902", title: "Write the brief" }, L.ports).create({ ...spec(), filename: "brief.docx" });
