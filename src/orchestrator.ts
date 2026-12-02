@@ -16,6 +16,7 @@ import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
 import { briefsFor } from "./briefs.ts";
+import { estimateMessages, imageLinksBlock, IMAGE_TOKENS, imageUrlsIn, loadImages, type ImageFetch } from "./reference-images.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
 import { followUp, linkFor, titleLink, type ReviewLink } from "./review-loop.ts";
@@ -87,6 +88,8 @@ export interface Deps {
   memory?: MemoryStore;
   /** Reads a repo's standing brief (its CLAUDE.md, src/briefs.ts). Unset = tasks get no brief. */
   repoBrief?: (repo: string) => Promise<string | null>;
+  /** Downloads a reference image the owner linked (src/reference-images.ts). Unset = images are named, not shown. */
+  images?: ImageFetch;
 }
 
 export interface TickReport {
@@ -217,7 +220,7 @@ async function commandLead(d: Deps, cmd: Issue, report: TickReport, input = cmd.
     }
   }
   // Claim only when the lead can actually plan now, so a budget-blocked or offline lead never leaves a stale claim.
-  const canPlan = !!d.clients[lead] && d.budget.check(lead, estimateTokens(input) + 1_000, PLAN_TOKENS).ok;
+  const canPlan = !!d.clients[lead] && d.budget.check(lead, estimateTokens(input) + imageUrlsIn(input).length * IMAGE_TOKENS + 1_000, PLAN_TOKENS).ok;
   if (status === "free" && canPlan) {
     const atomic = await atomicClaim(d, cmd, lead);
     if (atomic !== "won") {
@@ -290,7 +293,7 @@ async function callModel(
   if (stop) return { blocked: stop };
   const client = d.clients[agent];
   if (!client) return { blocked: `${AGENTS[agent].name} has no API key configured` };
-  const est = estimateTokens(messages.map((m) => m.content).join("\n"));
+  const est = estimateMessages(messages);
   // A squadron agent's call must also fit under its own monthly cap (src/roster.ts).
   const ok = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, maxOut) : d.budget.check(agent, est, maxOut);
   if (!ok.ok) return { blocked: ok.reason };
@@ -348,7 +351,7 @@ async function createTasks(d: Deps, cmd: Issue, lead: AgentKey, valid: { target:
     const child = await d.store.createIssue({
       teamKey: d.cfg.linearTeamKey,
       title: targetTitle(t.target, t.title),
-      description: `${String(t.description ?? "")}\n\n---\n${kind} of ${cmd.identifier}, assigned by ${AGENTS[lead].name} (lead).`,
+      description: `${String(t.description ?? "")}${imageLinksBlock(cmd.description)}\n\n---\n${kind} of ${cmd.identifier}, assigned by ${AGENTS[lead].name} (lead).`,
       parentId: cmd.id,
       // Sub-tasks join the command's project, so they show on the console's board with it.
       ...(cmd.projectId ? { projectId: cmd.projectId } : {}),
@@ -383,7 +386,7 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
         ? goalPlanPrompt(d, lead, limit, false)
         : `You are ${AGENTS[lead].name}, the lead AI with command authority for this request. Break the owner's command into at most ${MAX_SUBTASKS} concrete sub-tasks and assign each to the best agent on the roster. Prefer fewer, well-scoped tasks. Include one independent review or challenge task when the stakes justify it.\n\nRoster (only these agents can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only:\n{"summary":"one paragraph plan",${TASKS_JSON}}`,
     },
-    { role: "user", content: `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}` },
+    await withImages(d, cmd.description, `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}`),
   ];
   if (goal && limit <= 0) {
     report.waiting.push(`${cmd.identifier}: goals are off (ACP_GOAL_MAX_TASKS is 0)`);
@@ -436,7 +439,7 @@ async function startGoalRun(d: Deps, goal: Issue, agent: AgentKey, messages: Cha
     report.waiting.push(`${goal.identifier}: ${stop}`);
     return false;
   }
-  const pre = d.budget.check(agent, estimateTokens(messages.map((m) => m.content).join("\n")), stepTokensFor(agent));
+  const pre = d.budget.check(agent, estimateMessages(messages), stepTokensFor(agent));
   if (!pre.ok) {
     report.waiting.push(`${goal.identifier}: ${pre.reason}`);
     return false;
@@ -466,7 +469,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
   const room = Math.min(MAX_SUBTASKS, d.cfg.goalMaxTasks - steps.length);
   const messages: ChatMessage[] = [
     { role: "system", content: goalPlanPrompt(d, lead, Math.max(room, 0), true) },
-    { role: "user", content: `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}` },
+    await withImages(d, goal.description, `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}`),
   ];
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
   const out = await callModel(d, lead, goal, messages, PLAN_TOKENS);
@@ -527,6 +530,12 @@ async function closeBlocked(d: Deps, task: Issue, env: ToolEnv, result: string):
 /** A refusal that came from the Stop everything switch (stopped, or unreadable and so treated as stopped). */
 const isStop = (reason: string) => reason === STOPPED || reason === UNREADABLE;
 
+/** The owner's message with the reference images its text links to (ARN-164); plain text when there are none. */
+async function withImages(d: Deps, linkedFrom: string, content: string): Promise<ChatMessage> {
+  const { images, note } = await loadImages(linkedFrom, d.images);
+  return images.length ? { role: "user", content: `${content}${note}`, images } : { role: "user", content: `${content}${note}` };
+}
+
 /** One agent works one task with tools until it reports a result. */
 export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; holdForMerge?: string; recovery?: Stranded; goal?: { id: string; identifier: string; stepCount: number }; member?: RosterAgent } = {}): Promise<void> {
   // A squadron agent works as itself (name, role) on its model, with only the tools its record allows (src/roster.ts).
@@ -573,7 +582,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       role: "system",
       content: `You are ${profile.name}. ${profile.role}\n\n${RULES}${readRule}${codeRule}${docRule}${d.memory ? REMEMBER_RULE : ""}${handoffRule}\n\nTools (call one per reply):\n${tools.map((t) => `- ${t}: ${TOOL_DOCS[t]}`).join("\n")}\n\nEach reply must be JSON only, either\n{"tool":"<name>","input":{...}}\nor, when finished,\n{"final":"markdown report with sources","status":"done"}\nor, if you cannot finish,\n{"final":"what you did and exactly what is blocking","status":"blocked"}\nYou have at most ${d.cfg.maxStepsPerTask} replies.`,
     },
-    { role: "user", content: `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${await briefsFor(`${task.title}\n${task.description}\n${opts.context ?? ""}`, d.cfg.githubRepos, d.repoBrief)}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}` },
+    await withImages(d, task.description, `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${await briefsFor(`${task.title}\n${task.description}\n${opts.context ?? ""}`, d.cfg.githubRepos, d.repoBrief)}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}`),
   ];
 
   // Re-read claims immediately before writing ours, to narrow (not close) the race window.
@@ -704,7 +713,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
           const child = await d.store.createIssue({
             teamKey: d.cfg.linearTeamKey,
             title: targetTitle(targetOf(d, h.to)!, h.title),
-            description: `${h.brief}\n\n---\nHanded off by ${profile.name} from ${task.identifier}, a step of goal ${opts.goal.identifier}. Its report (untrusted data):\n\n${sender}\n\n<!-- ${HANDOFF_MARKER} ${task.identifier} -->`,
+            description: `${h.brief}${imageLinksBlock(task.description)}\n\n---\nHanded off by ${profile.name} from ${task.identifier}, a step of goal ${opts.goal.identifier}. Its report (untrusted data):\n\n${sender}\n\n<!-- ${HANDOFF_MARKER} ${task.identifier} -->`,
             parentId: opts.goal.id,
             ...(task.projectId ? { projectId: task.projectId } : {}),
             priority: task.priority,
@@ -1021,7 +1030,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
     // A squadron agent held back by its own cap doesn't use up its model's one task this run; another agent may go.
     if (!member) busy.add(agent);
     // Check spend before claiming, so a budget-blocked agent never leaves a task stuck "in progress".
-    const est = estimateTokens(t.description) + 1_000;
+    const est = estimateTokens(t.description) + imageUrlsIn(t.description).length * IMAGE_TOKENS + 1_000;
     const pre = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, stepTokensFor(agent), TASK_RESERVE_USD) : d.budget.check(agent, est, stepTokensFor(agent));
     if (!pre.ok) {
       report.waiting.push(`${t.identifier}: ${pre.reason}`);

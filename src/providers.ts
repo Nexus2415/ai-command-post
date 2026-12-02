@@ -1,8 +1,16 @@
 import { isSuspended, type AgentKey, type Config } from "./config.ts";
 
+export interface ImageInput {
+  mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+  /** Base64 of the file's bytes. */
+  data: string;
+}
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
+  /** Reference images sent with a user message (src/reference-images.ts). Ignored on other roles. */
+  images?: ImageInput[];
 }
 
 /** Provider-reported observations only, not an authenticated gateway usage receipt or settlement authority. */
@@ -105,6 +113,14 @@ function observedUsage(provider: string, requestedModel: string, j: any, maxOutp
   return { provider, requestedModel, reportedModel, responseId, totalInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens };
 }
 
+// Each provider's own shape for text plus images; a message without images stays plain text, as before.
+const anthropicMessage = (m: ChatMessage) => m.role === "user" && m.images?.length
+  ? { role: m.role, content: [...m.images.map((i) => ({ type: "image", source: { type: "base64", media_type: i.mediaType, data: i.data } })), { type: "text", text: m.content }] }
+  : { role: m.role, content: m.content };
+const chatCompletionsMessage = (m: ChatMessage) => m.role === "user" && m.images?.length
+  ? { role: m.role, content: [{ type: "text", text: m.content }, ...m.images.map((i) => ({ type: "image_url", image_url: { url: `data:${i.mediaType};base64,${i.data}` } }))] }
+  : { role: m.role, content: m.content };
+
 function splitSystem(messages: ChatMessage[]): { system: string; rest: ChatMessage[] } {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   return { system, rest: messages.filter((m) => m.role !== "system") };
@@ -119,7 +135,7 @@ export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch)
         "anthropic",
         "https://api.anthropic.com/v1/messages",
         { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
-        { model, max_tokens: maxOutputTokens, system, messages: rest },
+        { model, max_tokens: maxOutputTokens, system, messages: rest.map(anthropicMessage) },
       );
       const text = (j.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
       const reportedUsage = observedUsage("anthropic", model, j, maxOutputTokens);
@@ -132,7 +148,7 @@ export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch)
 export function chatCompletionsClient(provider: string, baseUrl: string, apiKey: string, model: string, f: Fetch = fetch): ModelClient {
   return {
     async chat(messages, { maxOutputTokens }) {
-      const body: Record<string, unknown> = { model, messages };
+      const body: Record<string, unknown> = { model, messages: messages.map(chatCompletionsMessage) };
       body[provider === "openai" ? "max_completion_tokens" : "max_tokens"] = maxOutputTokens;
       const j = await postJson(f, provider, `${baseUrl}/chat/completions`, { authorization: `Bearer ${apiKey}` }, body);
       const text = j.choices?.[0]?.message?.content ?? "";
@@ -162,7 +178,7 @@ export function geminiClient(apiKey: string, model: string, f: Fetch = fetch): M
         { "x-goog-api-key": apiKey },
         {
           ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-          contents: rest.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+          contents: rest.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [...(m.role === "user" ? (m.images ?? []).map((i) => ({ inline_data: { mime_type: i.mediaType, data: i.data } })) : []), { text: m.content }] })),
           generationConfig: { maxOutputTokens },
         },
         true, // Legacy free-tier client only; buildClients refuses suspended Gemini.

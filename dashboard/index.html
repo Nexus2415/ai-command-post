@@ -63,6 +63,9 @@ textarea{width:100%;min-height:84px;resize:vertical;border:1px solid var(--line)
 .actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .btn{border:1px solid var(--accent);background:var(--accent);color:var(--accent-fg);border-radius:6px;padding:8px 14px;font-weight:600;cursor:pointer}
 .btn.ghost{background:transparent;color:var(--accent)}
+.picbtn{display:inline-flex;align-items:center;min-height:44px}
+.pickfile{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+.pickfile:focus-visible+.note,.picbtn:focus-within{outline:2px solid var(--accent)}
 .btn:disabled{opacity:.5;cursor:not-allowed}
 .note{font-size:12.5px;color:var(--muted)}
 .msg{font-size:13px;padding:8px 10px;border-radius:6px}
@@ -219,6 +222,7 @@ button.link{background:none;border:0;padding:0;margin-left:8px;color:inherit;tex
         </div>
         <label class="eyebrow" for="cText">Message</label>
         <textarea id="cText" maxlength="4000" aria-describedby="cIntentNote cKeys"></textarea>
+        <div class="actions" id="cPics" hidden><label class="btn ghost picbtn" for="cImages">Add pictures</label><input type="file" id="cImages" class="pickfile" accept="image/png,image/jpeg,image/gif,image/webp" multiple><span class="note" id="cPicsNote" aria-live="polite">Optional: up to 2 reference pictures (a sketch, a screenshot, a design you like). The squadron sees them.</span></div>
         <div class="actions"><button class="btn" id="cSend" type="button">Send command</button><span class="note" id="cKeys">Ctrl+Enter to send</span></div>
         <div id="cSendMsg" class="msg" role="status" aria-live="polite" hidden></div>
         <p class="note" id="cIntentNote"></p>

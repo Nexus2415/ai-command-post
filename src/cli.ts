@@ -4,6 +4,7 @@
 //   node src/cli.ts tick     — run one cycle
 //   node src/cli.ts run      — run cycles every ACP_POLL_SECONDS until stopped
 
+import { linearImageFetcher } from "./reference-images.ts";
 import { AGENTS } from "./agents.ts";
 import { Budget } from "./budget.ts";
 import { loadConfig } from "./config.ts";
@@ -69,6 +70,8 @@ async function main() {
     // Shared memory between tasks (src/memory.ts): read and written only on live runs, never in a dry run.
     ...((): Pick<Deps, "memory"> => { const m = cfg.dryRun ? undefined : memoryStoreFrom(process.env, fetch, (l) => console.log(l)); return m ? { memory: m } : {}; })(),
     log: (l) => console.log(l),
+    // Reference images the owner linked in a goal or task (src/reference-images.ts, ARN-164): Linear uploads only.
+    images: linearImageFetcher(cfg.keys.linear),
     // Standing briefs (src/briefs.ts): each named repo's CLAUDE.md, read once per run with the lead's GitHub App token.
     repoBrief: ((cache: Map<string, Promise<string | null>>) => (repo: string) => {
       if (!cache.has(repo)) cache.set(repo, (async () => {
