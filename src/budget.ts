@@ -175,6 +175,12 @@ export class Budget {
     if (problem && (this.capUsd <= 0 || opts.resetMonth === month)) problem = null;
     this.ledgerProblem = problem;
     this.state = !problem && loaded && loaded.month === month ? loaded : { month, entries: [] };
+    // With settlement on, calls recorded before it was switched on (or by a run that didn't pass the setting) count at
+    // their reported cost too, so one month isn't half estimate, half real. Same rule as settle(): only a report for
+    // the priced model, and never an unreported call. The cap itself is untouched.
+    if (this.settleActual) {
+      for (const e of this.state.entries) if (e.reportedUsd !== undefined && !e.modelMismatch) e.usd = e.reportedUsd;
+    }
     // Keep a trusted ledger on disk every run so a later cap increase starts from a real record.
     if (!problem) this.persist();
   }
