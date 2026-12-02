@@ -201,6 +201,32 @@ test("engine: a review without a verdict is blocked for the owner; an unsigned l
   assert.equal(store.created.length, 0);
 });
 
+test("engine: failing checks decide a review with no model call; passing checks still go to the model (ARN-205)", async () => {
+  const head = "c".repeat(40);
+  const gh = (conclusion: string) => (async (url: string) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/pulls/7")) return Response.json({ title: "x", state: "open", head: { ref: "acp/arn-10-page", sha: head } });
+    if (u.pathname.endsWith("/pulls/7/files")) return Response.json([{ filename: "src/a.ts" }]);
+    if (u.pathname.endsWith(`/commits/${head}/check-runs`)) return Response.json({ check_runs: [{ name: "validate", status: "completed", conclusion }] });
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  for (const [conclusion, calls] of [["failure", 0], ["success", 1]] as const) {
+    const store = new MemoryStore();
+    const rev = store.add({ title: reviewTitle("ARN-10", 1) });
+    await store.comment(rev.id, signComment(SECRET, "link", rev.id, linkLine(link())));
+    let n = 0;
+    const d = deps(store, { claude: { async chat() { n++; return { text: final("1. Missing test.\nVerdict: CHANGES_REQUIRED"), inputTokens: 1, outputTokens: 1 }; } } });
+    d.toolEnv = (issue) => ({ githubToken: "t", f: gh(conclusion), dryRun: false, policy: { allowPullRequests: false, allowedRepos: ["Nexus2415/arnexyia-city"] }, comment: (b) => store.comment(issue.id, b), requestApproval: async () => {} });
+    await tick(d);
+    assert.equal(n, calls, conclusion);
+    assert.equal(store.created[0]?.title, "[Engineer] Fix review findings on ARN-10, round 1");
+    const sent = store.comments.get(store.issues[1]!.id)!.map((c) => c.body).join("\n");
+    // Only a head the model actually read lets the next round be incremental; a precheck verdict read no code.
+    assert.equal(sent.includes(`after ${head} by`), conclusion === "success");
+    if (conclusion === "failure") assert.match(store.created[0]!.description, /Checks fail on .*: validate/);
+  }
+});
+
 // ---------- the board ----------
 
 test("board: each task shows its newest loop step", () => {

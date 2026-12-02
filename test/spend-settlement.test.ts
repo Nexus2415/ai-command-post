@@ -18,8 +18,8 @@ const reserve = (b: Budget) => b.record({ agent: "claude", issue: "ARN-1", input
 test("reported cost prices cache reads and writes at their own rates", () => {
   const r = DEFAULT_RATES.claude;
   assert.equal(reportedCostUsd(r, usage()), (10_000 * 2 + 1_000 * 10) / 1e6);
-  // 4,000 plain + 5,000 read at $0.20 + 1,000 written at $2.50, plus output.
-  assert.equal(reportedCostUsd(r, usage({ cacheReadTokens: 5_000, cacheWriteTokens: 1_000 })), (4_000 * 2 + 5_000 * 0.2 + 1_000 * 2.5 + 1_000 * 10) / 1e6);
+  // 4,000 plain + 5,000 read at $0.10 + 1,000 written at $2.50, plus output.
+  assert.equal(reportedCostUsd(r, usage({ cacheReadTokens: 5_000, cacheWriteTokens: 1_000 })), (4_000 * 2 + 5_000 * 0.1 + 1_000 * 2.5 + 1_000 * 10) / 1e6);
 });
 
 test("off by default: a call still counts at its worst case; the provider's report is recorded beside it", () => {

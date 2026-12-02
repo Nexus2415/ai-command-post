@@ -71,9 +71,9 @@ test("Anthropic gets base64 image blocks before the text; plain messages stay pl
   await anthropicClient("k", "m", f).chat(withPic, { maxOutputTokens: 100 });
   assert.deepEqual(bodies[0].messages, [
     { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "QUJD" } }, { type: "text", text: "Build this" }] },
-    { role: "assistant", content: "ok" },
+    { role: "assistant", content: [{ type: "text", text: "ok", cache_control: { type: "ephemeral" } }] },
   ]);
-  assert.equal(bodies[0].system, "sys");
+  assert.deepEqual(bodies[0].system, [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }]);
 });
 
 test("chat-completions providers get an image_url data link after the text; no stray fields", async () => {

@@ -121,6 +121,25 @@ const chatCompletionsMessage = (m: ChatMessage) => m.role === "user" && m.images
   ? { role: m.role, content: [{ type: "text", text: m.content }, ...m.images.map((i) => ({ type: "image_url", image_url: { url: `data:${i.mediaType};base64,${i.data}` } }))] }
   : { role: m.role, content: m.content };
 
+/**
+ * ARN-205: prompt caching. An agent re-sends its whole conversation every reply, so two cache breakpoints mark it:
+ * the system prompt (rules and tools, identical across a run's tasks) and the newest message (so the next reply reads
+ * everything before it from the cache at a tenth of the price). Nothing in the cached prefix changes between replies:
+ * no timestamps or ids, and the loop only appends. The 5-minute cache fits a task's replies, which come seconds apart;
+ * a 1-hour cache costs twice as much to write and would only pay off for reviews more than 5 minutes apart.
+ */
+const CACHE = { type: "ephemeral" } as const;
+function anthropicCached(system: string, rest: ChatMessage[]): { system?: unknown[]; messages: any[] } {
+  const messages: any[] = rest.map(anthropicMessage);
+  const last = messages[messages.length - 1];
+  if (last) {
+    const blocks = typeof last.content === "string" ? [{ type: "text", text: last.content }] : [...last.content];
+    blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: CACHE };
+    messages[messages.length - 1] = { role: last.role, content: blocks };
+  }
+  return { ...(system ? { system: [{ type: "text", text: system, cache_control: CACHE }] } : {}), messages };
+}
+
 function splitSystem(messages: ChatMessage[]): { system: string; rest: ChatMessage[] } {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   return { system, rest: messages.filter((m) => m.role !== "system") };
@@ -135,7 +154,7 @@ export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch)
         "anthropic",
         "https://api.anthropic.com/v1/messages",
         { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
-        { model, max_tokens: maxOutputTokens, system, messages: rest.map(anthropicMessage) },
+        { model, max_tokens: maxOutputTokens, ...anthropicCached(system, rest) },
       );
       const text = (j.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
       const reportedUsage = observedUsage("anthropic", model, j, maxOutputTokens);

@@ -235,8 +235,9 @@ test("Anthropic client sends system separately and reads usage", async () => {
   const r = await c.chat([{ role: "system", content: "S" }, { role: "user", content: "U" }], { maxOutputTokens: 10 });
   assert.deepEqual(r, { text: "hi", inputTokens: 7, outputTokens: 3, truncated: false, reportedUsage: { provider: "anthropic", requestedModel: "m", reportedModel: "m", responseId: "synthetic-message", totalInputTokens: 7, outputTokens: 3, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null } });
   const body = JSON.parse(String(seen[0]!.init.body));
-  assert.equal(body.system, "S");
-  assert.deepEqual(body.messages, [{ role: "user", content: "U" }]);
+  // ARN-205: the system prompt and the newest message each carry a 5-minute cache breakpoint.
+  assert.deepEqual(body.system, [{ type: "text", text: "S", cache_control: { type: "ephemeral" } }]);
+  assert.deepEqual(body.messages, [{ role: "user", content: [{ type: "text", text: "U", cache_control: { type: "ephemeral" } }] }]);
 });
 
 test("Gemini client maps roles and usage", async () => {

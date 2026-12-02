@@ -10,7 +10,7 @@ import type { Issue, TaskStore } from "./linear.ts";
 import type { ClaimStore } from "./claims.ts";
 import type { ActivityKind, ActivitySink } from "./activity.ts";
 import { ProviderError, type ChatMessage, type ModelClient } from "./providers.ts";
-import { currentDocumentReceipt, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
+import { currentDocumentReceipt, reviewFacts, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
@@ -20,7 +20,7 @@ import { estimateMessages, imageLinksBlock, IMAGE_TOKENS, imageUrlsIn, loadImage
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
 import { documentFormat } from "./document-linear.ts";
-import { followUp, linkFor, titleLink, type ReviewLink } from "./review-loop.ts";
+import { followUp, linkFor, precheck, titleLink, type ReviewLink } from "./review-loop.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
 
 const RETRY_MARKER = "ACP retry";
@@ -305,7 +305,10 @@ async function callModel(
   if (onAdmitted) await onAdmitted();
   const r = await client.chat(messages, { maxOutputTokens: maxOut });
   // ARN-172: settle against the provider's own usage report. A failed or lost call keeps its worst-case reservation.
-  if (r.reportedUsage && reserved.id) d.budget.settle(reserved.id, r.reportedUsage);
+  const settled = r.reportedUsage && reserved.id ? d.budget.settle(reserved.id, r.reportedUsage) : null;
+  // ARN-205: one line per call so caching's saving is measurable from the run log (estimate vs the provider's report).
+  const u = r.reportedUsage;
+  if (u) console.log(`[usage] ${issue.identifier}${member ? ` ${member.id}` : ""}: in ${u.totalInputTokens} (cache read ${u.cacheReadTokens ?? 0}, write ${u.cacheWriteTokens ?? 0}), out ${u.outputTokens}; estimated $${reserved.usd.toFixed(4)}, real $${settled?.reportedUsd?.toFixed(4) ?? "?"}`);
   if (meta) meta.truncated = r.truncated === true;
   return r.text;
 }
@@ -636,6 +639,28 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     if (known) messages[1]!.content += `\n\n---\n${known}`;
   }
 
+  // ARN-205: before a review spends a model call, the engine checks GitHub's facts itself (src/review-loop.ts precheck).
+  // A shortcut becomes this task's one reply and goes through the normal finish below; anything unclear is a review.
+  let preset: string | null = null;
+  let reviewedHead: { sha: string; model: string } | undefined;
+  if (loop?.kind === "review" && !env.dryRun && tools.includes("github.pr_diff")) {
+    const model = d.cfg.models[agent];
+    const fullNote = `\n\n---\nDo a FULL review this round: the previous round was read by a different model, so call github.pr_diff WITHOUT "since" and read the whole pull request.`;
+    try {
+      const facts = await reviewFacts(env, loop.repo, Number(loop.pr.split("/").pop()));
+      const pc = precheck(loop, facts, model);
+      if (pc.kind === "verdict") preset = JSON.stringify({ final: pc.report, status: "done" });
+      else {
+        reviewedHead = { sha: facts.headSha, model };
+        if (!pc.incremental && loop.since) messages[1]!.content += fullNote;
+        console.log(`[review] ${task.identifier}: ${pc.note} of ${loop.pr} at ${facts.headSha.slice(0, 7)}`);
+      }
+    } catch (e) {
+      if (loop.since && loop.since.model !== model) messages[1]!.content += fullNote;
+      console.log(`[review] ${task.identifier}: precheck skipped (${(e as Error).message}); the model reviews as usual`);
+    }
+  }
+
   let toolCallAttempted = false;
   // What each reply did, one short line each, so a run that ends without a report can be diagnosed (ARN-196).
   const trace: string[] = [];
@@ -644,7 +669,8 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     const meta: { truncated?: boolean } = {};
     let out: string | { blocked: string };
     try {
-      out = await callModel(d, agent, task, messages, maxOut, meta, () => mark("step", step), member);
+      out = preset ?? await callModel(d, agent, task, messages, maxOut, meta, () => mark("step", step), member);
+      preset = null;
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       if (!toolCallAttempted) {
@@ -730,7 +756,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
           try {
             const fu = await followUp({ store: d.store, teamKey: d.cfg.linearTeamKey, secret: d.cfg.provenanceSecret }, {
               task, final: String(j["final"]), openedPullRequests: loop ? [] : env.openedPullRequests ?? [], openedBranches: env.openedBranches ?? [],
-              link: loop, ...(member ? { member: member.id } : {}),
+              link: loop, ...(member ? { member: member.id } : {}), ...(reviewedHead ? { reviewed: reviewedHead } : {}),
               ...(opts.goal ? { goal: { id: opts.goal.id, room: d.cfg.goalMaxTasks - opts.goal.stepCount - (handedOff.includes("Handed off to") ? 1 : 0) } } : {}),
             });
             if (fu.kind !== "none") reviewed = `\n\nReview loop: ${fu.note}`;
