@@ -49,6 +49,8 @@ jobs:
           ACP_DRY_RUN: ${{ vars.ACP_DRY_RUN || 'true' }}
           ACP_MONTHLY_BUDGET_USD: ${{ vars.ACP_MONTHLY_BUDGET_USD || '0' }}
           ACP_LEDGER_RESET: ${{ vars.ACP_LEDGER_RESET }}
+          # The owner's choice to count real cost instead of the estimate (ARN-172/ARN-206). Off unless set to true.
+          ACP_SETTLE_ACTUAL_USAGE: ${{ vars.ACP_SETTLE_ACTUAL_USAGE || 'false' }}
           ACP_ALLOW_PULL_REQUESTS: ${{ vars.ACP_ALLOW_PULL_REQUESTS || 'false' }}
           ACP_MAX_STEPS: ${{ vars.ACP_MAX_STEPS || '6' }}
           # Goal caps (src/goals.ts): most steps and most engine runs one [Goal] issue may use. Code caps them at 25 and 50.
