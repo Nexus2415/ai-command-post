@@ -622,14 +622,15 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     }
     if (opts.recovery.attempt > MAX_RECOVERIES) {
       await closeBlocked(d, task, env, `${RESULT_MARKER} (${profile.name}, blocked)\n\nThis task's engine run was interrupted ${opts.recovery.attempt} times (timeout, cancel or crash) without reporting, so it is not retried automatically again. No model call was made. Narrow the task or raise ACP_MAX_STEPS, then move it to Todo to retry.`);
-      if (d.activity) await d.activity.record(task, `acp:${agent}`, "blocked");
+      if (d.activity) await d.activity.record(task, `acp:${agent}`, "blocked", undefined, member?.id);
       report.worked.push(`${task.identifier} blocked: interrupted ${opts.recovery.attempt} times`);
       return;
     }
     await d.store.comment(task.id, `${RECOVERY_MARKER} ${opts.recovery.attempt}/${MAX_RECOVERIES}: the earlier run on this task ended without reporting (timeout, cancel or crash); ${profile.name} is resuming it.`);
   } else await d.store.setState(task.id, d.cfg.linearTeamKey, "started");
   // Telemetry only from here: the claim is held. Every exit below writes exactly one terminal row.
-  const mark = async (kind: ActivityKind, step?: number) => { if (d.activity) await d.activity.record(task, `acp:${agent}`, kind, step); };
+  // Each row names the squadron agent this run works as (ARN-217), so pages never have to guess it from the title.
+  const mark = async (kind: ActivityKind, step?: number) => { if (d.activity) await d.activity.record(task, `acp:${agent}`, kind, step, member?.id); };
   await mark("started");
   // Lessons from earlier tasks join the brief only once this run holds the task. A failed read just means none.
   let lessons: Lesson[] = [];

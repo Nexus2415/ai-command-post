@@ -26,11 +26,13 @@ export interface ActivityEvent {
   kind: ActivityKind;
   step: number | null;
   at: string;
+  /** The squadron agent (src/roster.ts id) the engine routed this run to, or null when it ran as the plain model. */
+  member: string | null;
 }
 
 export interface ActivitySink {
   /** Records the next lifecycle row for this task. Never throws: telemetry must not stop or change work. */
-  record(issue: { id: string; identifier: string }, executor: string, kind: ActivityKind, step?: number): Promise<void>;
+  record(issue: { id: string; identifier: string }, executor: string, kind: ActivityKind, step?: number, member?: string): Promise<void>;
 }
 
 /** Shared numbering: one rising seq per (issue) inside this run. */
@@ -49,19 +51,29 @@ export function supabaseActivity(url: string, key: string, runId: string, f: Fet
   const headers = { apikey: key, authorization: `Bearer ${key}`, "content-type": "application/json", prefer: "resolution=ignore-duplicates,return=minimal" };
   const next = sequencer();
   let warned = false;
+  // ARN-217: the squadron agent goes in the `member` column. Until the owner has added that column, the store refuses
+  // the field; the run then writes rows without it (as before) and says once which SQL line is missing.
+  let memberColumn = true;
   return {
-    async record(issue, executor, kind, step) {
-      const row = {
+    async record(issue, executor, kind, step, member) {
+      const row: Record<string, unknown> = {
         issue_id: issue.id, identifier: issue.identifier, executor, run_id: runId, seq: next(issue.id), kind,
         step: Number.isInteger(step) ? step : null, at: new Date(now()).toISOString(),
       };
+      if (member && memberColumn) row["member"] = member;
       // A terminal row is what ends "working" before the heartbeat ages out, so it gets one retry. The unique key
       // (run_id, issue_id, seq) makes the retry harmless if the first write did land.
       const tries = TERMINAL_KINDS.includes(kind) ? 2 : 1;
       try {
         for (let i = 1; ; i++) {
           try {
-            const res = await f(endpoint, { method: "POST", headers, body: JSON.stringify(row), signal: AbortSignal.timeout(5_000) });
+            let res = await f(endpoint, { method: "POST", headers, body: JSON.stringify(row), signal: AbortSignal.timeout(5_000) });
+            if (res.status === 400 && "member" in row && /member/.test(await res.text().catch(() => ""))) {
+              memberColumn = false;
+              delete row["member"];
+              log("activity rows are written without the squadron agent: the acp_activity.member column is missing (db/workspace.sql, ARN-217)");
+              res = await f(endpoint, { method: "POST", headers, body: JSON.stringify(row), signal: AbortSignal.timeout(5_000) });
+            }
             if (!res.ok) throw new Error(`activity store ${res.status}`);
             break;
           } catch (e) { if (i >= tries) throw e; }
@@ -81,8 +93,8 @@ export function memoryActivity(runId: string, now: () => number = Date.now): Act
   const next = sequencer();
   return {
     events,
-    async record(issue, executor, kind, step) {
-      events.push({ issueId: issue.id, identifier: issue.identifier, executor, runId, seq: next(issue.id), kind, step: Number.isInteger(step) ? step! : null, at: new Date(now()).toISOString() });
+    async record(issue, executor, kind, step, member) {
+      events.push({ issueId: issue.id, identifier: issue.identifier, executor, runId, seq: next(issue.id), kind, step: Number.isInteger(step) ? step! : null, at: new Date(now()).toISOString(), member: member ?? null });
     },
   };
 }

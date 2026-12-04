@@ -154,7 +154,7 @@ test("readActivity: claims, then rows, then claims again, by time, with GETs onl
   assert.ok(db.seen.every(s => s.startsWith("GET ")), "read-only");
   assert.equal(db.seen.length, 3);
   assert.match(db.seen[0]!, /acp_claims\?select=issue_id,executor,run_id,claimed_at&claimed_at=gte\.[^&]+&order=claimed_at\.desc&limit=1000$/);
-  assert.match(db.seen[1]!, /acp_activity\?select=run_id,issue_id,seq,identifier,executor,kind,step,at&at=gte\.[^&]+&order=at\.desc&limit=1000$/);
+  assert.match(db.seen[1]!, /acp_activity\?select=\*&at=gte\.[^&]+&order=at\.desc&limit=1000$/);
   assert.equal(db.seen[2], db.seen[0]);
 });
 
@@ -550,4 +550,73 @@ test("squadron styles: only working moves, motion pauses when hidden and stops f
   assert.match(css, /html\[data-hidden\][^{]*\{animation-play-state:paused\}/);
   assert.match(css, /\.sqc\{[^}]*min-height:44px/);
   assert.match(css, /max-width:640px\)\{\s*\.chain\{grid-template-columns:minmax\(0,1fr\)/, "the chain stacks on phones");
+});
+
+// ---------- ARN-217: the engine records which squadron agent ran ----------
+
+test("ARN-217 engine: every row of a squadron run names the agent; a plain run names none", async () => {
+  const free = { budget: new Budget({ capUsd: 15, path: null, rates: { ...RATES, claude: { inputPerM: 0, outputPerM: 0, freeTier: true } } }) };
+  {
+    const store = new Store(); store.add({ title: "[Engineer] fix the page" });
+    const activity = memoryActivity("run-e");
+    await tick(deps(store, { claude: scripted([TOOL, DONE]) }, { activity, ...free }));
+    assert.equal(kinds(activity), "started,step,step,done");
+    assert.ok(activity.events.every(e => e.member === "engineer" && e.executor === "acp:claude"));
+  }
+  {
+    const store = new Store(); store.add({ title: "[Claude] plain task" });
+    const activity = memoryActivity("run-p");
+    await tick(deps(store, { claude: scripted([DONE]) }, { activity, ...free }));
+    assert.ok(activity.events.length > 0 && activity.events.every(e => e.member === null));
+  }
+});
+
+test("ARN-217 sink: writes the member column, and falls back without it (logged once) while the column is missing", async () => {
+  const bodies: any[] = [];
+  const logs: string[] = [];
+  let column = true;
+  const f = (async (_u: any, init: any) => {
+    const b = JSON.parse(init.body); bodies.push(b);
+    if ("member" in b && !column) return new Response(JSON.stringify({ code: "PGRST204", message: "Could not find the 'member' column of 'acp_activity' in the schema cache" }), { status: 400 });
+    return new Response(null, { status: 201 });
+  }) as typeof fetch;
+  const ok = supabaseActivity("https://x.supabase.co", "k", "run", f, () => NOW, l => logs.push(l));
+  await ok.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "started", undefined, "inspector");
+  assert.equal(bodies[0].member, "inspector");
+  await ok.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "step", 1);
+  assert.equal("member" in bodies[1], false, "a plain run sends no member field at all");
+  bodies.length = 0; column = false;
+  const old = supabaseActivity("https://x.supabase.co", "k", "run", f, () => NOW, l => logs.push(l));
+  await old.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "started", undefined, "inspector");
+  await old.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "done", undefined, "inspector");
+  assert.deepEqual(bodies.map(b => "member" in b), [true, false, false], "one refused try, then rows without the column");
+  assert.deepEqual(bodies.map(b => b.seq), [1, 1, 2], "the fallback keeps the row's sequence number");
+  assert.equal(logs.filter(l => l.includes("member column is missing")).length, 1);
+  assert.equal(logs.filter(l => l.includes("not written")).length, 0, "rows still land: telemetry is not lost");
+});
+
+const withMember = (r: any, member: string | null) => ({ ...r, member });
+
+test("ARN-217 Team map: the recorded agent wins over the title, and the title is only the fallback for older rows", () => {
+  const c = [claim("iss-1", "acp:claude", "run-a", 35_000)];
+  // The title says Inspector but the engine recorded Engineer: the Engineer is shown working.
+  const rec = members([withMember(row("started", 30_000), "engineer"), withMember(row("step", 10_000), "engineer")], c);
+  assert.equal(rec.members.engineer.state, "working");
+  assert.equal(rec.members.engineer.issue, "ARN-12");
+  assert.equal(rec.members.inspector.state, "idle");
+  // A row from before the column existed (member null/absent) still uses the "[Inspector]" title.
+  const old = members([withMember(row("started", 30_000), null), row("step", 10_000)], c);
+  assert.equal(old.members.inspector.state, "working");
+  // An unknown id, or one the site can't place under this lead AI, is ignored rather than trusted.
+  assert.equal((wa.validEvent as any)(withMember(row("step", 1_000), "janitor")).member, null);
+  assert.equal((wa.validEvent as any)({ ...withMember(row("step", 1_000), "engineer"), executor: "acp:chatgpt" }).member, null);
+  // Rows of one run that disagree about the agent name nobody.
+  const split = members([withMember(row("started", 30_000), "engineer"), withMember(row("step", 10_000), "writer")], c);
+  assert.ok(Object.values(split.members).every((m: any) => m.state === "idle"));
+  assert.equal(split.agents.claude.state, "working", "the lead AI still shows its own live run");
+});
+
+test("ARN-217 schema: workspace.sql adds the nullable, checked member column", () => {
+  const sql = readFileSync(new URL("../db/workspace.sql", import.meta.url), "utf8");
+  assert.match(sql, /alter table acp_activity add column if not exists member text check \(member is null or member ~ '\^\[a-z\]\[a-z0-9-\]\{1,30\}\$'\);/);
 });
