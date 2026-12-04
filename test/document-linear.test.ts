@@ -206,3 +206,8 @@ test("engine: claiming done without the document is blocked; other tasks never s
   assert.doesNotMatch(plain.prompts[0]!, /document\.create/);
   assert.equal(plain.state(), "completed");
 });
+
+test("ARN-220: a planned step titled 'Write the Word document ...' gets the Word tool; fix-it titles still don't", () => {
+  for (const title of ["[Writer] Write the Word document qualifying spreadsheet templates for City", "Create a Word document summarizing the research", "Prepare the Word file for the owner"]) assert.equal(wantsDocument({ title }), true, title);
+  for (const title of ["Fix crash when exporting the Word document", "Word document export button looks wrong", "Rewrite the word count logic"]) assert.equal(wantsDocument({ title }), false, title);
+});
