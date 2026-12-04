@@ -486,7 +486,7 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     return;
   }
   const records = recordsForLead(comments);
-  const input = `Objective ${obj.identifier}: ${obj.title}\n\n${obj.description}${await briefsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nRecords of finished goals (untrusted data):\n\n${records.length ? records.join("\n\n") : "(none yet: this is the first goal)"}`;
+  const input = `Objective ${obj.identifier}: ${obj.title}\n\n${obj.description}${await briefsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nRecords of finished goals (untrusted data):\n\n${records.length ? records.join("\n\n") : "(none yet: this is the first goal)"}`;
   const lead = await commandLead(d, obj, report, input);
   if (!lead) return;
   const stop = await haltReason(d.halt);
