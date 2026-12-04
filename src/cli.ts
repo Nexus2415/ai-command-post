@@ -72,19 +72,24 @@ async function main() {
     log: (l) => console.log(l),
     // Reference images the owner linked in a goal or task (src/reference-images.ts, ARN-164): Linear uploads only.
     images: linearImageFetcher(cfg.keys.linear),
-    // Standing briefs (src/briefs.ts): each named repo's CLAUDE.md, read once per run with the lead's GitHub App token.
-    repoBrief: ((cache: Map<string, Promise<string | null>>) => (repo: string) => {
-      if (!cache.has(repo)) cache.set(repo, (async () => {
-        const token = (await tokens.tokenFor(cfg.defaultLead).catch(() => undefined)) ?? cfg.keys.github;
-        if (!token) return null;
-        const r = await fetch(`https://api.github.com/repos/${repo}/contents/CLAUDE.md`, {
-          headers: { accept: "application/vnd.github.raw+json", authorization: `Bearer ${token}`, "x-github-api-version": "2022-11-28" },
-          signal: AbortSignal.timeout(15_000),
-        });
-        return r.ok ? await r.text() : null;
-      })().catch(() => null));
-      return cache.get(repo)!;
-    })(new Map()),
+    // Standing briefs and named docs (src/briefs.ts): read once per run with the lead's GitHub App token.
+    ...((): Pick<Deps, "repoBrief" | "repoDoc"> => {
+      const cache = new Map<string, Promise<string | null>>();
+      const readFile = (repo: string, path: string) => {
+        const key = `${repo}:${path}`;
+        if (!cache.has(key)) cache.set(key, (async () => {
+          const token = (await tokens.tokenFor(cfg.defaultLead).catch(() => undefined)) ?? cfg.keys.github;
+          if (!token) return null;
+          const r = await fetch(`https://api.github.com/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}`, {
+            headers: { accept: "application/vnd.github.raw+json", authorization: `Bearer ${token}`, "x-github-api-version": "2022-11-28" },
+            signal: AbortSignal.timeout(15_000),
+          });
+          return r.ok ? await r.text() : null;
+        })().catch(() => null));
+        return cache.get(key)!;
+      };
+      return { repoBrief: (repo) => readFile(repo, "CLAUDE.md"), repoDoc: readFile };
+    })(),
     toolEnv: (issue) => ({
       githubToken: cfg.keys.github,
       ...((): { githubAuth?: () => Promise<string | undefined> } => {
