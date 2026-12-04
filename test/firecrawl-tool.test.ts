@@ -42,3 +42,27 @@ test("outside a dry run the tools call Firecrawl as before", async () => {
   assert.equal(p.output, "# page");
   assert.deepEqual(calls, ["/v2/search", "/v2/scrape"]);
 });
+
+test("a task's searches are capped, so a confused agent can't drain the Firecrawl credits", async () => {
+  const { SEARCHES_PER_TASK } = await import("../src/tools.ts");
+  assert.equal(SEARCHES_PER_TASK, 5);
+  const calls2: string[] = [];
+  const f = (async (url: string) => { calls2.push(url); return new Response(JSON.stringify({ data: { web: [] } }), { status: 200 }); }) as unknown as typeof fetch;
+  const e: ToolEnv = { firecrawlKey: "fc-test", dryRun: false, f, searchesLeft: 2, policy: { allowPullRequests: false, allowedRepos: [] }, comment: async () => {}, requestApproval: async () => {} };
+  const one = () => runTool({ tool: "firecrawl.search", input: { query: "q" } }, ["firecrawl.search"], e);
+  assert.ok((await one()).ok);
+  assert.ok((await one()).ok);
+  const third = await one();
+  assert.equal(third.ok, false);
+  assert.match(third.output, /used all its web searches/);
+  assert.equal(calls2.length, 2, "the refused search never reached Firecrawl");
+});
+
+test("search snippets are cut to one short line, so a long result doesn't bloat every later reply", async () => {
+  const f = (async () => new Response(JSON.stringify({ data: { web: [{ title: "T", url: "https://a.example", description: "x\n".repeat(1000) }] } }), { status: 200 })) as unknown as typeof fetch;
+  const e: ToolEnv = { firecrawlKey: "fc-test", dryRun: false, f, policy: { allowPullRequests: false, allowedRepos: [] }, comment: async () => {}, requestApproval: async () => {} };
+  const r = await runTool({ tool: "firecrawl.search", input: { query: "q" } }, ["firecrawl.search"], e);
+  assert.ok(r.ok);
+  assert.ok(r.output.length < 400, `got ${r.output.length} characters`);
+  assert.match(r.output, /https:\/\/a\.example/);
+});

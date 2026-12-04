@@ -10,7 +10,7 @@ import type { Issue, TaskStore } from "./linear.ts";
 import type { ClaimStore } from "./claims.ts";
 import type { ActivityKind, ActivitySink } from "./activity.ts";
 import { ProviderError, type ChatMessage, type ModelClient } from "./providers.ts";
-import { currentDocumentReceipt, markReadyForReview, reviewFacts, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
+import { currentDocumentReceipt, markReadyForReview, reviewFacts, runTool, SEARCHES_PER_TASK, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
@@ -547,7 +547,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const base = AGENTS[agent];
   const profile = member ? { ...base, name: member.name, role: member.role, tools: base.tools.filter((t) => member.tools.includes(t)) } : base;
   // Links the task names are fetchable; links in later tool results are added as they arrive (exact match only).
-  const env: ToolEnv = { ...d.toolEnv(task), taskIdentifier: task.identifier, allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), openedBranches: new Set(), openedPullRequests: [] };
+  const env: ToolEnv = { ...d.toolEnv(task), taskIdentifier: task.identifier, allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), searchesLeft: SEARCHES_PER_TASK, openedBranches: new Set(), openedPullRequests: [] };
   if (env.document?.taskId !== task.id) env.document = undefined;
   env.documentReceipt = undefined; // Never borrow a receipt from an earlier attempt.
   // A review or fix task in the review loop (src/review-loop.ts) is known only by the engine's signed link on it.

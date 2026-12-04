@@ -13,6 +13,9 @@ export interface ToolResult {
   output: string;
 }
 
+/** Web searches one task may make: 5 searches = 10 Firecrawl credits at most, so the free 1,000 a month covers ~100 tasks. */
+export const SEARCHES_PER_TASK = 5;
+
 export interface ToolEnv {
   githubToken?: string;
   /** This AI's own GitHub token (its GitHub App, src/identity.ts); used instead of githubToken when present. */
@@ -34,6 +37,11 @@ export interface ToolEnv {
    * AI send what it has read to an address of the attacker's choosing (e.g. https://evil.example/?d=<file contents>).
    */
   allowedUrls?: Set<string>;
+  /**
+   * Web searches this task may still make (firecrawl.search). Unset = no limit. The engine sets SEARCHES_PER_TASK, so
+   * a confused agent can't drain the Firecrawl credits (2 credits a search; the free plan has 1,000 a month).
+   */
+  searchesLeft?: number;
   f?: Fetch;
   /**
    * acp/ branches this task opened in this run (ARN-149). github.update_pull_request writes only to these, so an AI
@@ -264,6 +272,12 @@ async function gh(env: ToolEnv, path: string, init: RequestInit = {}): Promise<a
     throw new Error(`GitHub ${res.status}: ${j.message ?? "request failed"} (${where}${need ? `; app permission needed: ${need}` : ""})`);
   }
   return j;
+}
+
+/** A search snippet on one short line: Firecrawl can return whole page sections, which every later reply re-sends. */
+function oneLineSnippet(d: unknown): string {
+  const t = String(d ?? "").replace(/\s+/g, " ").trim();
+  return t.length > 300 ? `${t.slice(0, 300)}…` : t;
 }
 
 async function firecrawl(env: ToolEnv, path: string, body: unknown): Promise<any> {
@@ -625,9 +639,13 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
     const query = str(input, "query");
     // Firecrawl calls spend account credits, so a dry run never makes one.
     if (env.dryRun) return `DRY RUN: would search the web for "${query}"`;
+    if (env.searchesLeft !== undefined) {
+      if (env.searchesLeft <= 0) throw new Error("This task has used all its web searches; work from the results you have, or report blocked");
+      env.searchesLeft--;
+    }
     const j = await firecrawl(env, "/v2/search", { query, limit: Math.min(Number(input["limit"] ?? 5), 10) });
     const web = j.data?.web ?? j.data ?? [];
-    return (Array.isArray(web) ? web : []).map((r: any) => `- ${r.title ?? ""} ${r.url}\n  ${r.description ?? ""}`).join("\n") || "No results";
+    return (Array.isArray(web) ? web : []).map((r: any) => `- ${r.title ?? ""} ${r.url}\n  ${oneLineSnippet(r.description)}`).join("\n") || "No results";
   },
   async "firecrawl.scrape"(input, env) {
     const url = str(input, "url");
@@ -690,7 +708,7 @@ export const TOOL_DOCS: Record<string, string> = {
   "github.pr_checks": '{"repo":"owner/name","pr":123} — wait (up to 4 minutes) for a pull request\'s checks and report each result, with failing log lines',
   "github.update_pull_request":
     '{"repo":"owner/name","branch":"acp/short-name","message":"one-line commit message","files":[same shape as open_pull_request]} — push a fix to a PR you opened in this task; edits apply to the branch as it is now',
-  "firecrawl.search": '{"query":"text","limit?":5} — web search',
+  "firecrawl.search": '{"query":"text","limit?":5} — web search; returns titles, links and snippets (open a result with firecrawl.scrape). At most 5 searches per task',
   "firecrawl.scrape": '{"url":"https://..."} — fetch one page as markdown',
   "linear.comment": '{"body":"markdown"} — post a progress note on your task',
   "document.create": '{"filename":"report.docx","title":"Report","sections":[{"heading":"Summary","paragraphs":["Text"]}]} — create one private document (filename ending .docx for Word or .pdf for PDF, as the task asks) and return its verified receipt. For an Excel spreadsheet send instead {"filename":"costs.xlsx","sheets":[{"name":"Costs","rows":[["Item","USD"],["Hosting",0],["Total",{"formula":"SUM(B2:B2)"}]]}]} (row 1 is the bold header; cells are text, numbers, true/false, null or a formula using SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, ROUND, ABS, IF, AND, OR). For a PowerPoint presentation send {"filename":"deck.pptx","title":"Deck title","slides":[{"title":"Slide title","bullets":["Point"]}]} (1-20 slides, up to 8 bullets each). Only when explicitly available',

@@ -165,3 +165,31 @@ test("an agent starts a task only with a whole task's reserve left, but a task a
   assert.equal(b.checkMember("inspector", 8, "claude", 2_000, 4_000).ok, true, "a mid-task step still fits under the cap");
   assert.equal(b.checkMember("engineer", 20, "claude", 2_000, 4_000, 1.5).ok, true, "another agent's spend doesn't count");
 });
+
+test("a [Researcher] task with no links can search the web, then read a page the search found (ARN-213 W6)", async () => {
+  const store = new MemoryStore();
+  const t = store.add({ title: "[Researcher] Find marketplaces for printable planners" });
+  const seen: ChatMessage[][] = [];
+  const hits: string[] = [];
+  const f = (async (url: string) => {
+    hits.push(new URL(url).pathname);
+    const json = url.endsWith("/v2/search")
+      ? { success: true, data: { web: [{ title: "Market A", url: "https://market-a.example/sellers", description: "fees" }] } }
+      : { success: true, data: { markdown: "# Seller fees: 6.5%" } };
+    return new Response(JSON.stringify(json), { status: 200 });
+  }) as unknown as typeof fetch;
+  const claude = scripted([
+    JSON.stringify({ tool: "firecrawl.search", input: { query: "printable planner marketplace seller fees" } }),
+    JSON.stringify({ tool: "firecrawl.scrape", input: { url: "https://market-a.example/sellers" } }),
+    done("Market A charges 6.5%. Source: https://market-a.example/sellers"),
+  ], seen);
+  const d = deps(store, { claude });
+  const base = d.toolEnv;
+  d.toolEnv = (issue) => ({ ...base(issue), firecrawlKey: "fc-test", f });
+  await tick(d);
+  assert.match(seen[0]![0]!.content, /^You are Researcher\./);
+  assert.match(seen[0]![0]!.content, /- firecrawl\.search:/, "the Researcher is offered web search");
+  assert.doesNotMatch(seen[0]![0]!.content, /github\.|document\.create/, "and still nothing else");
+  assert.deepEqual(hits, ["/v2/search", "/v2/scrape"], "a link from the search may be opened");
+  assert.equal(store.state(t.id), "completed");
+});

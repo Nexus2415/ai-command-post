@@ -18,7 +18,7 @@ test("the founding squadron is valid: four sections, six agents, caps inside the
 });
 
 test("an agent can't hold a tool its model doesn't have, or none at all", () => {
-  assert.match(rosterProblems(with_({ tools: ["firecrawl.search"] }), 15).join("\n"), /tool firecrawl\.search is not one Claude has/);
+  assert.match(rosterProblems(with_({ tools: ["github.merge_pull_request"] }), 15).join("\n"), /tool github\.merge_pull_request is not one Claude has/);
   assert.match(rosterProblems(with_({ tools: [] }), 15).join("\n"), /at least one tool/);
 });
 
