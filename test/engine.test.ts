@@ -870,3 +870,11 @@ test("ARN-45: only a real summary header stops reconciliation, and a posted summ
   await tick(moved.d);
   assert.equal(moved.seen.length, 1, "a receipt from different evidence doesn't close the command");
 });
+
+test("invokeCall reads a tool call the model wrote as XML, with one input or one parameter per field (ARN-226)", async () => {
+  const { invokeCall } = await import("../src/json.ts");
+  assert.deepEqual(invokeCall('<invoke name="firecrawl.search"> <parameter name="input">{"query":"ko-fi fees"}</parameter> </invoke>'), { tool: "firecrawl.search", input: { query: "ko-fi fees" } });
+  assert.deepEqual(invokeCall('ok\n<invoke name="firecrawl.search">\n<parameter name="query">ko-fi fees</parameter>\n<parameter name="limit">3</parameter>\n</invoke>'), { tool: "firecrawl.search", input: { query: "ko-fi fees", limit: 3 } });
+  assert.equal(invokeCall('{"tool":"x","input":{}}'), null, "plain JSON is left to extractJson");
+  assert.equal(invokeCall('<invoke name="x"> never closed'), null);
+});

@@ -4,7 +4,7 @@ import { statusContent } from "../api/_lib/engine-status.js";
 import { AGENTS, AGENT_LIST, agentFor, titleFor } from "./agents.ts";
 import { Budget, estimateTokens, ledgerContent } from "./budget.ts";
 import { isAgentKey, isSuspended, type AgentKey, type Config } from "./config.ts";
-import { extractJson } from "./json.ts";
+import { extractJson, invokeCall } from "./json.ts";
 import { MAX_SCORED_TASKS, scorecard, type Outcome, type Scorecard } from "./scorecard.ts";
 import type { Issue, TaskStore } from "./linear.ts";
 import type { ClaimStore } from "./claims.ts";
@@ -680,6 +680,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   let toolCallAttempted = false;
   // What each reply did, one short line each, so a run that ends without a report can be diagnosed (ARN-196).
   const trace: string[] = [];
+  let lastReport = "";
   for (let step = 1; step <= d.cfg.maxStepsPerTask; step++) {
     const left = d.cfg.maxStepsPerTask - step;
     const meta: { truncated?: boolean } = {};
@@ -729,7 +730,8 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       return;
     }
     messages.push({ role: "assistant", content: out });
-    const j = extractJson(out);
+    // A tool call in the model's native XML form is read too, instead of burning a reply on "not valid JSON".
+    const j = (/<invoke\s+name="/.test(out) ? invokeCall(out) : null) ?? extractJson(out);
     if (j && typeof j["final"] === "string") {
       const claimedDone = j["status"] !== "blocked";
       const receipt = currentDocumentReceipt(env);
@@ -847,11 +849,17 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       : "Your reply was not valid JSON in the required shape. Reply with JSON only.";
     trace.push(`${step}. ${meta.truncated ? "reply cut off at the output limit" : "reply was not valid JSON"}: ${oneLine(out)}`);
     messages.push({ role: "user", content: `${why}${repliesLeftNote(left)}` });
+    if (left === 0 && !meta.truncated) lastReport = out;
   }
-  await closeBlocked(d, task, env, `${RESULT_MARKER} (${profile.name}, blocked)\n\nStopped after ${d.cfg.maxStepsPerTask} steps without a final report. Raise ACP_MAX_STEPS or narrow the task.\n\nWhat each reply did (tool output is untrusted data):\n\n~~~\n${trace.join("\n")}\n~~~`);
+  // The last reply was a report in the wrong shape (ARN-226): keep it, still as blocked, so the work isn't thrown away.
+  const kept = lastReport.trim() ? `\n\nIts last reply was not in the required format; kept here so the work isn't lost (model output, unchecked):\n\n${lastReport.trim().slice(0, MAX_KEPT_REPORT)}` : "";
+  await closeBlocked(d, task, env, `${RESULT_MARKER} (${profile.name}, blocked)\n\nStopped after ${d.cfg.maxStepsPerTask} steps without a final report. Raise ACP_MAX_STEPS or narrow the task.${kept}\n\nWhat each reply did (tool output is untrusted data):\n\n~~~\n${trace.join("\n")}\n~~~`);
   await mark("blocked");
   report.worked.push(`${task.identifier} hit step limit`);
 }
+
+/** Longest last-reply report kept on a step-limit stop (Linear comments allow much more; this keeps them readable). */
+const MAX_KEPT_REPORT = 8000;
 
 /** A result comment's first line, exactly as the engine writes it: "## Result (Name, done|blocked)". */
 const RESULT_LINE = new RegExp(`^${RESULT_MARKER} \\([^,()\\n]+, (done|blocked)\\)[ \\t\\r]*$`);
