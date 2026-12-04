@@ -378,3 +378,20 @@ test("reference images: a picture that can't be loaded is named, never guessed, 
   assert.equal(user.images, undefined);
   assert.match(user.content, /Could not load reference 1: Linear answered 404\. Don't guess/);
 });
+
+test("ARN-225: with the claim store on, a goal is reviewed by the very next run once its last step finishes", async () => {
+  const { memoryClaims } = await import("../src/claims.ts");
+  const rows = new Map();
+  const store = new MemoryStore();
+  const goal = store.add({ title: "[Goal] Write a short report" });
+  const claude = scripted([planReply(1), JSON.stringify({ status: "done", summary: "Report written." })]);
+  const chatgpt = scripted([done("Report done.")]);
+  // Each tick is a separate engine run (its own run id), sharing one claim table, seconds apart as in a chain.
+  const run = () => tick({ ...deps(store, { claude, chatgpt }), claims: memoryClaims(rows) });
+  assert.deepEqual((await run()).planned, ["T-1 → 1 steps"]);
+  assert.deepEqual((await run()).worked, ["T-2 done by ChatGPT"]);
+  const third = await run();
+  assert.ok(!third.waiting.some((w) => /holds it in the claim store/.test(w)), third.waiting.join("; "));
+  assert.equal(store.state(goal.id), "completed");
+  assert.equal(rows.has(goal.id), false, "the goal's row was given back when the run ended");
+});

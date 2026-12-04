@@ -27,6 +27,14 @@ export interface ClaimStore {
   acquire(issueId: string, executor: string): Promise<{ won: boolean; holder: string }>;
   /** This store's run id: the fence that activity rows (src/activity.ts) carry, so reads trust only the holder. */
   readonly runId?: string;
+  /**
+   * Gives back this run's row for one issue, when the run finishes normally. The engine does it for commands and goals
+   * it acted on: without it the next run couldn't act on that goal for the whole lease, so a goal whose last step had
+   * just finished waited 30 minutes for its review, the chain stopped, and the goal sat until the schedule fired, hours
+   * later. Task rows are kept (the Team map reads them to show finished work). A run that crashes never releases, so its
+   * rows still fence it until the lease ends, as before. Only this run's own row is ever removed.
+   */
+  release?(issueId: string): Promise<void>;
 }
 
 /** Supabase/PostgREST store. Atomic because issue_id is the primary key and duplicates are ignored, not overwritten. */
@@ -64,6 +72,9 @@ export function supabaseClaims(url: string, key: string, f: Fetch = fetch, runId
       }
       return holderOf(row.executor, row.run_id, executor, runId);
     },
+    async release(issueId) {
+      await call(`${base}?issue_id=eq.${encodeURIComponent(issueId)}&run_id=eq.${encodeURIComponent(runId)}`, { method: "DELETE", headers: { ...headers, prefer: "return=minimal" } });
+    },
   };
 }
 
@@ -86,6 +97,9 @@ export function memoryClaims(rows = new Map<string, { executor: string; run: str
         return { won: true, holder: executor };
       }
       return holderOf(held.executor, held.run, executor, runId);
+    },
+    async release(issueId) {
+      if (rows.get(issueId)?.run === runId) rows.delete(issueId);
     },
   };
 }

@@ -198,6 +198,9 @@ export function claimsOn(labels: string[], comments: { body: string; createdAt?:
  * claim is not foreign: a command keeps the ACP lead recorded in its winning claim (planning retries and reconciliation). A free command is claimed before acting.
  * Returns the lead that may act on the command, or null when it is fenced off.
  */
+/** Commands and goals whose claim-store row this run took; given back when the run ends (src/claims.ts release). */
+const commandRows = new WeakMap<Deps, Set<string>>();
+
 async function commandLead(d: Deps, cmd: Issue, report: TickReport, input = cmd.description): Promise<AgentKey | null> {
   let { lead } = activeLead(d, cmd);
   const labels = d.store.getLabels ? await d.store.getLabels(cmd.id) : cmd.labels;
@@ -214,7 +217,7 @@ async function commandLead(d: Deps, cmd: Issue, report: TickReport, input = cmd.
   }
   // A command this AI already holds is still taken in the claim store for this run, so two runs never both act on it.
   if (status === "own") {
-    const atomic = await atomicClaim(d, cmd, lead);
+    const atomic = await commandClaim(d, cmd, lead);
     if (atomic !== "won") {
       report.waiting.push(atomic);
       return null;
@@ -223,7 +226,7 @@ async function commandLead(d: Deps, cmd: Issue, report: TickReport, input = cmd.
   // Claim only when the lead can actually plan now, so a budget-blocked or offline lead never leaves a stale claim.
   const canPlan = !!d.clients[lead] && d.budget.check(lead, estimateTokens(input) + imageUrlsIn(input).length * IMAGE_TOKENS + 1_000, PLAN_TOKENS).ok;
   if (status === "free" && canPlan) {
-    const atomic = await atomicClaim(d, cmd, lead);
+    const atomic = await commandClaim(d, cmd, lead);
     if (atomic !== "won") {
       report.waiting.push(atomic);
       return null;
@@ -253,6 +256,15 @@ async function claimsAfterWrite(d: Deps, issue: Issue): Promise<ExecutorClaim[]>
  * Takes the claim store's row for this run before acting (and before writing the Linear claim), when a store is set.
  * "won" = go ahead; anything else = stand down with that reason. An unreachable store is never read as a win.
  */
+async function commandClaim(d: Deps, cmd: Issue, agent: AgentKey): Promise<"won" | string> {
+  const r = await atomicClaim(d, cmd, agent);
+  if (r === "won" && d.claims) {
+    if (!commandRows.has(d)) commandRows.set(d, new Set());
+    commandRows.get(d)!.add(cmd.id);
+  }
+  return r;
+}
+
 async function atomicClaim(d: Deps, issue: Issue, agent: AgentKey): Promise<"won" | string> {
   if (!d.claims) return "won";
   try {
@@ -1133,6 +1145,12 @@ export async function tick(deps: Deps): Promise<TickReport> {
     }
   }
   await saveLedger(d);
+  // This run is finished: give back its rows on commands and goals, so the next run (a chained one starts seconds later)
+  // can review a goal at once instead of waiting out the lease.
+  for (const id of commandRows.get(d) ?? []) {
+    await d.claims?.release?.(id).catch((e) => report.errors.push(`claim store: a row was not released (${(e as Error).message}); it lapses after the lease`));
+  }
+  commandRows.delete(d);
   await publishStatus(d, report, await scoreRun(d, issues));
   d.log?.(JSON.stringify({ at: new Date().toISOString(), ...report, budget: d.budget.summary() }));
   return report;
