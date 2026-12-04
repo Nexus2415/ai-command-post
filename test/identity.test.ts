@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import { loadConfig } from "../src/config.ts";
-import { appJwt, appSettingFor, appSlug, createTokenSource, type GitHubApp } from "../src/identity.ts";
+import { appJwt, appSettingFor, appSlug, createTokenSource, scopePermissions, type GitHubApp } from "../src/identity.ts";
 import { runTool, type ToolEnv } from "../src/tools.ts";
 
 // Each AI's own GitHub App (src/identity.ts). A throwaway key made in the test and a fake GitHub only.
@@ -47,6 +47,7 @@ test("an AI with an app gets its own installation token, cached until near expir
   const calls: { url: string; auth: string }[] = [];
   let clock = Date.parse("2026-11-25T12:00:00Z");
   const f = (async (url: any, init: any) => {
+    if (!String(url).endsWith("/access_tokens")) return new Response(JSON.stringify({ id: 678, permissions: {} }));
     calls.push({ url: String(url), auth: init.headers.authorization });
     return new Response(JSON.stringify({ token: `ghs_app_${calls.length}`, expires_at: new Date(clock + 3_600_000).toISOString() }), { status: 201 });
   }) as typeof fetch;
@@ -99,13 +100,33 @@ test("only the App ID and key are needed: the installation is looked up once, an
   }) as typeof fetch;
   const tokens = createTokenSource({ apps, f, now: () => Date.parse("2026-11-25T12:00:00Z") });
   assert.equal(await tokens.tokenFor("claude"), "ghs_found");
-  assert.equal(urls[1], "https://api.github.com/app/installations/991/access_tokens");
+  assert.equal(urls[1], "https://api.github.com/app/installations/991");
+  assert.equal(urls[2], "https://api.github.com/app/installations/991/access_tokens");
   assert.match((appSettingFor({ ACP_GH_APP_CLAUDE_KEY: PEM }, "claude") as any).error, /ARNEXYIA_CLAUDE_BOT/);
   // Not installed, or installed in more than one place: refuse rather than guess.
   for (const [list, why] of [[[], /isn't installed/], [[{ id: 1 }, { id: 2 }], /installed in 2 places/]] as const) {
     const g = (async () => new Response(JSON.stringify(list))) as typeof fetch;
     await assert.rejects(createTokenSource({ apps, f: g, sharedToken: "ghp_shared" }).tokenFor("claude"), why);
   }
+});
+
+test("tokens ask only for what the engine uses, and the run log names extra and missing grants (ARN-214)", async () => {
+  const held = { metadata: "read", contents: "write", pull_requests: "write", checks: "read", actions: "write", administration: "write", workflows: "write", secrets: "write", issues: "write" };
+  let asked: any;
+  const f = (async (url: any, init: any) => {
+    if (String(url).endsWith("/installations/678")) return new Response(JSON.stringify({ id: 678, permissions: held }));
+    asked = JSON.parse(init.body);
+    return new Response(JSON.stringify({ token: "ghs_scoped", expires_at: "2026-11-25T13:00:00Z" }), { status: 201 });
+  }) as typeof fetch;
+  const tokens = createTokenSource({ apps: loadConfig(env()).githubApps, f, now: () => Date.parse("2026-11-25T12:00:00Z") });
+  assert.equal(await tokens.tokenFor("claude"), "ghs_scoped");
+  // statuses isn't granted, so it isn't asked for (GitHub would refuse the whole token); actions is asked for as read.
+  assert.deepEqual(asked, { permissions: { metadata: "read", contents: "write", pull_requests: "write", checks: "read", actions: "read" } });
+  const line = tokens.permissionReport("claude")!;
+  assert.match(line, /granted but unused: actions=write, administration=write, issues=write, secrets=write, workflows=write/);
+  assert.match(line, /missing: statuses=read/);
+  assert.equal(scopePermissions({ ...held, statuses: "read" }).missing.length, 0);
+  assert.deepEqual(scopePermissions({ contents: "read" }), { request: { contents: "read" }, extra: [], missing: ["metadata=read", "contents=write", "pull_requests=write", "checks=read", "statuses=read", "actions=read"] });
 });
 
 test("the app's name is read from GitHub with its own key", async () => {

@@ -117,6 +117,17 @@ async function main() {
   console.log(`Keys read from: ${keyNames.join(", ") || "none of the alternates"}`);
   // Say why an app is refused (the reason names settings, never their values), so the owner can fix the right one.
   for (const [k, v] of Object.entries(cfg.githubApps)) if (v && "error" in v) console.log(`GitHub app ${k}: ${v.error}`);
+  // ARN-214: what each app's installation actually holds, so a grant beyond what the engine uses is visible.
+  for (const [k, v] of Object.entries(cfg.githubApps)) {
+    if (!v || "error" in v) continue;
+    const agent = k as keyof typeof cfg.githubApps;
+    try {
+      await tokens.tokenFor(agent);
+      console.log(tokens.permissionReport(agent) ?? `GitHub app ${k}: permissions not read`);
+    } catch (e) {
+      console.log(`GitHub app ${k}: permissions not read (${(e as Error).message})`);
+    }
+  }
 
   const once = async () => {
     const r = await tick(deps);
