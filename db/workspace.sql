@@ -204,6 +204,8 @@ create table if not exists acp_activity (
 create index if not exists acp_activity_at_idx on acp_activity (at desc);
 alter table acp_activity enable row level security;
 revoke all on acp_activity from anon, authenticated;
+-- ARN-217 (2026-12-04): the squadron agent (src/roster.ts id) the engine routed the run to; null = the plain model.
+alter table acp_activity add column if not exists member text check (member is null or member ~ '^[a-z][a-z0-9-]{1,30}$');
 
 -- Shared engine memory (src/memory.ts): short lessons one engine task leaves for later tasks. Written only by the
 -- engine with the server key; read back by later tasks as untrusted data. Set retired = true to make a lesson unread.

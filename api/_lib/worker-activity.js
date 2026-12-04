@@ -68,7 +68,9 @@ export function validEvent(r) {
   if (r.step != null && (!Number.isInteger(r.step) || r.step < 1)) return null;
   const at = time(r.at);
   if (!Number.isFinite(at)) return null;
-  return { run: r.run_id, issue: r.issue_id, identifier: r.identifier, agent, executor: r.executor, seq: r.seq, kind: r.kind, step: r.step ?? null, at };
+  // The squadron agent the engine recorded for this run (ARN-217). Only a known agent of this lead AI counts.
+  const member = typeof r.member === "string" ? SQUADRON.find(m => m.id === r.member && m.lead === agent)?.id ?? null : null;
+  return { run: r.run_id, issue: r.issue_id, identifier: r.identifier, agent, executor: r.executor, seq: r.seq, kind: r.kind, step: r.step ?? null, at, member };
 }
 
 const unknownAll = (reason) => Object.fromEntries(ENGINE_AGENTS.map(a => [a, { state: "unknown", reason }]));
@@ -144,7 +146,12 @@ export function projectActivity({ ok, complete = true, rows, claims, changed, li
     if (!groups.has(k)) groups.set(k, { agent: r.agent, claim, rows: [] });
     groups.get(k).rows.push(r);
   }
-  for (const g of groups.values()) attempts.push({ agent: g.agent, state: attemptState(g.rows, g.claim.at, nowMs, lin.get(g.rows[0].identifier)) });
+  for (const g of groups.values()) {
+    // One run works as one agent. Rows that disagree about which one are not trusted to name it.
+    const named = new Set(g.rows.map(r => r.member).filter(Boolean));
+    const member = named.size === 1 ? [...named][0] : named.size > 1 ? false : null;
+    attempts.push({ agent: g.agent, member, state: attemptState(g.rows, g.claim.at, nowMs, lin.get(g.rows[0].identifier)) });
+  }
   // A live claim with no rows from its run: something holds the task, but its activity can't be seen.
   for (const [issue, c] of claimOf) {
     if (c.agent && c.valid && nowMs - c.at <= LEASE_MS && !groups.has(c.run_id + "\u0000" + issue)) {
@@ -153,13 +160,15 @@ export function projectActivity({ ok, complete = true, rows, claims, changed, li
   }
   const agents = {};
   for (const a of ENGINE_AGENTS) agents[a] = summarize(attempts.filter(x => x.agent === a).map(x => x.state), nowMs);
-  // Each squadron agent, from the attempts on tasks its name heads, inside its own lead AI's runs only. An attempt
+  // Each squadron agent, from the runs the engine recorded as that agent (ARN-217); rows written before the engine
+  // recorded it fall back to the task title's "[Agent]" prefix, the same rule the engine routes by. An attempt
   // with no task (a claim that can't be read) can't be pinned to an agent, so it stays on the lead AI alone; and while
   // the lead AI itself reads unknown, its agents never read idle.
   const titles = titlesOf instanceof Map ? titlesOf : new Map();
   const members = {};
   for (const m of SQUADRON) {
-    const mine = attempts.filter(x => x.agent === m.lead && x.state.identifier && memberFor(titles.get(x.state.identifier))?.id === m.id).map(x => x.state);
+    const who = x => (x.member === false ? null : x.member ?? memberFor(titles.get(x.state.identifier))?.id ?? null);
+    const mine = attempts.filter(x => x.agent === m.lead && x.state.identifier && who(x) === m.id).map(x => x.state);
     const v = summarize(mine, nowMs);
     members[m.id] = v.state === "idle" && agents[m.lead]?.state === "unknown" ? { state: "unknown", reason: "its squadron lead's activity can't be confirmed" } : v;
   }
@@ -188,7 +197,7 @@ export async function readSnapshot(env, f = fetch, nowMs = Date.now()) {
     const claimPath = `acp_claims?select=issue_id,executor,run_id,claimed_at&claimed_at=gte.${claimSince}&order=claimed_at.desc&limit=${CLAIM_LIMIT}`;
     const before = await get(claimPath);
     const since = encodeURIComponent(new Date(nowMs - WINDOW_MS).toISOString());
-    const rows = await get(`acp_activity?select=run_id,issue_id,seq,identifier,executor,kind,step,at&at=gte.${since}&order=at.desc&limit=${ROW_LIMIT}`);
+    const rows = await get(`acp_activity?select=*&at=gte.${since}&order=at.desc&limit=${ROW_LIMIT}`);
     const after = await get(claimPath);
     const was = new Map(before.map(c => [c?.issue_id, claimKey(c)]));
     const changed = new Set(after.filter(c => c && was.has(c.issue_id) && was.get(c.issue_id) !== claimKey(c)).map(c => c.issue_id));
