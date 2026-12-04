@@ -193,3 +193,27 @@ test("a [Researcher] task with no links can search the web, then read a page the
   assert.deepEqual(hits, ["/v2/search", "/v2/scrape"], "a link from the search may be opened");
   assert.equal(store.state(t.id), "completed");
 });
+
+test("an XML-form tool call still runs, and a last reply in the wrong shape is kept on a step-limit stop (ARN-226)", async () => {
+  const store = new MemoryStore();
+  const t = store.add({ title: "[Researcher] Ko-fi fees" });
+  const hits: string[] = [];
+  const f = (async (url: string) => {
+    hits.push(new URL(url).pathname);
+    return new Response(JSON.stringify({ success: true, data: { web: [{ title: "Ko-fi", url: "https://ko-fi.example/pricing", description: "5%" }] } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const claude = scripted([
+    '<invoke name="firecrawl.search"> <parameter name="input">{"query":"ko-fi fees"}</parameter> </invoke>',
+    "# Ko-fi report\n\nKo-fi charges 5%. Source: https://ko-fi.example/pricing",
+  ]);
+  const d = deps(store, { claude });
+  d.cfg = { ...d.cfg, maxStepsPerTask: 2 };
+  const base = d.toolEnv;
+  d.toolEnv = (issue) => ({ ...base(issue), firecrawlKey: "fc-test", f });
+  await tick(d);
+  assert.deepEqual(hits, ["/v2/search"], "the XML call ran as a real search");
+  const r = results(store, t.id)[0]!;
+  assert.match(r, /^## Result \(Researcher, blocked\)/, "still blocked: a report in the wrong shape never counts as done");
+  assert.match(r, /kept here so the work isn't lost[\s\S]*Ko-fi charges 5%/);
+  assert.match(r, /2\. reply was not valid JSON/);
+});

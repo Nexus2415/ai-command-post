@@ -33,3 +33,28 @@ export function extractJson(text: string): Record<string, unknown> | null {
   }
   return null;
 }
+
+/**
+ * A tool call the model wrote in its native XML form instead of the JSON the engine asks for (ARN-226: 6 of 20 replies
+ * were lost this way). Accepts `<invoke name="tool"><parameter name="input">{...}</parameter></invoke>` or one
+ * `<parameter>` per input field. Returns {tool, input} for the FIRST call only, or null. The call is then checked
+ * exactly like a JSON one (tool allowlist, policy), so this widens nothing.
+ */
+export function invokeCall(text: string): Record<string, unknown> | null {
+  const m = /<invoke\s+name="([^"]{1,80})"\s*>([\s\S]*?)<\/invoke>/.exec(text);
+  if (!m) return null;
+  const params = [...m[2]!.matchAll(/<parameter\s+name="([^"]{1,80})"\s*>([\s\S]*?)<\/parameter>/g)];
+  const value = (raw: string): unknown => {
+    const t = raw.trim();
+    try {
+      return JSON.parse(t);
+    } catch {
+      return t;
+    }
+  };
+  const only = params.length === 1 && params[0]![1] === "input" ? value(params[0]![2]!) : undefined;
+  const input = only && typeof only === "object" && !Array.isArray(only)
+    ? only as Record<string, unknown>
+    : Object.fromEntries(params.map((p) => [p[1]!, value(p[2]!)]));
+  return { tool: m[1]!, input };
+}
