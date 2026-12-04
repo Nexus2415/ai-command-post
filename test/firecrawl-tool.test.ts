@@ -45,7 +45,7 @@ test("outside a dry run the tools call Firecrawl as before", async () => {
 
 test("a task's searches are capped, so a confused agent can't drain the Firecrawl credits", async () => {
   const { SEARCHES_PER_TASK } = await import("../src/tools.ts");
-  assert.equal(SEARCHES_PER_TASK, 5);
+  assert.equal(SEARCHES_PER_TASK, 10);
   const calls2: string[] = [];
   const f = (async (url: string) => { calls2.push(url); return new Response(JSON.stringify({ data: { web: [] } }), { status: 200 }); }) as unknown as typeof fetch;
   const e: ToolEnv = { firecrawlKey: "fc-test", dryRun: false, f, searchesLeft: 2, policy: { allowPullRequests: false, allowedRepos: [] }, comment: async () => {}, requestApproval: async () => {} };

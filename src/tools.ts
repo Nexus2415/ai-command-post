@@ -13,8 +13,8 @@ export interface ToolResult {
   output: string;
 }
 
-/** Web searches one task may make: 5 searches = 10 Firecrawl credits at most, so the free 1,000 a month covers ~100 tasks. */
-export const SEARCHES_PER_TASK = 5;
+/** Web searches one task may make: 10 searches = 20 Firecrawl credits at most (page reads are 1 credit each, bounded by ACP_MAX_STEPS). ARN-218 showed 5 was too few to cover 5 marketplaces. */
+export const SEARCHES_PER_TASK = 10;
 
 export interface ToolEnv {
   githubToken?: string;
@@ -708,7 +708,7 @@ export const TOOL_DOCS: Record<string, string> = {
   "github.pr_checks": '{"repo":"owner/name","pr":123} — wait (up to 4 minutes) for a pull request\'s checks and report each result, with failing log lines',
   "github.update_pull_request":
     '{"repo":"owner/name","branch":"acp/short-name","message":"one-line commit message","files":[same shape as open_pull_request]} — push a fix to a PR you opened in this task; edits apply to the branch as it is now',
-  "firecrawl.search": '{"query":"text","limit?":5} — web search; returns titles, links and snippets (open a result with firecrawl.scrape). At most 5 searches per task',
+  "firecrawl.search": `{"query":"text","limit?":5} — web search; returns titles, links and snippets (open a result with firecrawl.scrape). At most ${SEARCHES_PER_TASK} searches per task`,
   "firecrawl.scrape": '{"url":"https://..."} — fetch one page as markdown',
   "linear.comment": '{"body":"markdown"} — post a progress note on your task',
   "document.create": '{"filename":"report.docx","title":"Report","sections":[{"heading":"Summary","paragraphs":["Text"]}]} — create one private document (filename ending .docx for Word or .pdf for PDF, as the task asks) and return its verified receipt. For an Excel spreadsheet send instead {"filename":"costs.xlsx","sheets":[{"name":"Costs","rows":[["Item","USD"],["Hosting",0],["Total",{"formula":"SUM(B2:B2)"}]]}]} (row 1 is the bold header; cells are text, numbers, true/false, null or a formula using SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, ROUND, ABS, IF, AND, OR). For a PowerPoint presentation send {"filename":"deck.pptx","title":"Deck title","slides":[{"title":"Slide title","bullets":["Point"]}]} (1-20 slides, up to 8 bullets each). Only when explicitly available',
