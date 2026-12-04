@@ -48,6 +48,15 @@ export const GOAL_LIMITS = Object.freeze([
   "If the outcome is unclear or needs the owner's decision, stop and ask in a comment instead of guessing.",
 ]);
 
+export const INTENTS = Object.freeze(["command", "goal", "objective", "question"]);
+
+// The limits written into every objective filed from the site. The engine enforces its own caps in code
+// (ACP_OBJECTIVE_MAX_GOALS, each goal's caps, the budget and the Stop switch); see src/objectives.ts.
+export const OBJECTIVE_LIMITS = Object.freeze([
+  "Work this as a series of goals, one at a time. Each goal is one milestone of at most 3 small steps, and builds on what the owner has merged.",
+  ...GOAL_LIMITS.slice(1),
+]);
+
 // Neither intent may smuggle the engine marker: only the server adds it, and only for commands.
 const neutralize = t => t.replaceAll(COMMAND_MARKER, "[command marker removed]");
 
@@ -63,6 +72,15 @@ export function buildIssue(intent, text, lead, at, imageLinks = []) {
   }
   if (!Object.hasOwn(LEADS, lead) || SUSPENDED_LEADS.includes(lead)) throw new Error("Command lead is not authorized.");
   const name = LEADS[lead];
+  if (intent === "objective") {
+    // An objective is turned into one goal after another by the engine (src/objectives.ts), which recognizes it by the
+    // [Objective] title alone. Same rules as a goal: the owner writes the aim, the server fixes the limits.
+    const aim = first.replace(/^\s*(\[[^\]]{0,40}\]\s*)+/, "").trim() || "Untitled objective";
+    return {
+      title: `[Objective] ${aim}`,
+      description: `**Objective set from AI Command Post**\n\n- Lead AI: ${name}\n${stamp}\n- Intent: objective\n\n## Objective\n\n${clean}${imageLinks.length ? `\n\n## Reference pictures from the owner\n\n${imageLinks.join("\n")}` : ""}\n\n## Limits (set by the server)\n\n${OBJECTIVE_LIMITS.map(l => `- ${l}`).join("\n")}`,
+    };
+  }
   if (intent === "goal") {
     // A goal is worked step by step by the planner (src/goals.ts), which recognizes it by the [Goal] title alone.
     // The owner only writes the outcome; the limits below are fixed here so a goal can't be worded past them.
@@ -110,8 +128,8 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
     return error(400, "Scope and formatting are fixed by the server.");
   }
   const { intent, text, idempotencyKey } = body;
-  if (intent !== "command" && intent !== "question" && intent !== "goal") return error(400, "intent must be command, goal or question.");
-  if (Object.hasOwn(body, "images") && intent !== "goal") return error(400, "Pictures can only be added to a goal.");
+  if (!INTENTS.includes(intent)) return error(400, "intent must be command, goal, objective or question.");
+  if (Object.hasOwn(body, "images") && intent !== "goal" && intent !== "objective") return error(400, "Pictures can only be added to a goal or an objective.");
   const pictures = readGoalImages(body.images);
   if (pictures.error) return error(400, pictures.error);
   if (typeof text !== "string" || !text.trim()) return error(400, "Text is required.");

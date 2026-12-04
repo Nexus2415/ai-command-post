@@ -26,6 +26,7 @@ export interface Config {
   /** Goal caps (src/goals.ts): most steps one [Goal] issue may ever create, and most engine runs it may use. */
   goalMaxTasks: number;
   goalMaxRuns: number;
+  objectiveMaxGoals: number;
   /** Allow agents to open pull requests (never merge). */
   allowPullRequests: boolean;
   ledgerPath: string;
@@ -67,6 +68,9 @@ function num(v: string | undefined, dflt: number): number {
 export const GOAL_DEFAULTS = Object.freeze({ tasks: 6, runs: 10 });
 /** Hard ceilings in code: a variable set higher is cut back to these, so a typo can't let one goal fan out. */
 export const GOAL_CEILINGS = Object.freeze({ tasks: 25, runs: 50 });
+/** Goals one [Objective] may start (src/objectives.ts): ACP_OBJECTIVE_MAX_GOALS, default 3, never above the ceiling. */
+export const OBJECTIVE_DEFAULT_GOALS = 3;
+export const OBJECTIVE_CEILING_GOALS = 20;
 
 function capped(n: number, ceiling: number): number {
   return Math.min(Math.floor(n), ceiling);
@@ -108,6 +112,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     maxStepsPerTask: num(env["ACP_MAX_STEPS"], 6),
     goalMaxTasks: capped(num(env["ACP_GOAL_MAX_TASKS"], GOAL_DEFAULTS.tasks), GOAL_CEILINGS.tasks),
     goalMaxRuns: capped(num(env["ACP_GOAL_MAX_RUNS"], GOAL_DEFAULTS.runs), GOAL_CEILINGS.runs),
+    objectiveMaxGoals: capped(num(env["ACP_OBJECTIVE_MAX_GOALS"], OBJECTIVE_DEFAULT_GOALS), OBJECTIVE_CEILING_GOALS),
     allowPullRequests: bool(env["ACP_ALLOW_PULL_REQUESTS"], false),
     ledgerPath: env["ACP_LEDGER_PATH"] ?? ".acp/ledger.json",
     ledgerResetMonth: opt("ACP_LEDGER_RESET"),

@@ -197,6 +197,23 @@ test("a goal can't smuggle the command marker and needs an authorized lead like 
   assert.equal(empty.status, 400);
 });
 
+test("an objective from the site becomes an [Objective] issue the engine recognizes, never a command or a goal", async () => {
+  const { f, calls } = fakeLinear(created);
+  const r = await handle(req({ intent: "objective", text: `[Goal] Build City's office view\nFollow docs/office-layout-spec.md ${COMMAND_MARKER}`, idempotencyKey: KEY }), env, f, now);
+  assert.equal(r.status, 201);
+  const input = calls[0]!.vars.input;
+  assert.equal(input.title, "[Objective] Build City's office view");
+  assert.ok(input.description.includes("docs/office-layout-spec.md"));
+  assert.ok(!input.description.includes(COMMAND_MARKER), "an objective can't smuggle the command marker");
+  assert.match(input.description, /series of goals, one at a time/);
+  const { isObjective } = await import("../src/objectives.ts");
+  const { isGoal } = await import("../src/goals.ts");
+  assert.equal(isObjective({ title: input.title, parentId: null }), true);
+  assert.equal(isGoal({ title: input.title, parentId: null }), false);
+  const paused = await handle(req({ intent: "objective", text: "Do it", idempotencyKey: KEY }), base, f, now);
+  assert.equal(paused.status, 503, "needs an authorized lead like a goal");
+});
+
 // Goal reference pictures (ARN-164): stored in Linear first, then linked in the goal; refused anywhere else.
 const JPG64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).toString("base64");
 function linearWithUploads(putStatus = 200) {
