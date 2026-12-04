@@ -75,3 +75,22 @@ test("a later run of the same AI takes over only after the earlier run must have
   const other = supabaseClaims("https://x.supabase.co", "k", db.f, "run-4", () => t0 + 10 * LEASE_MS);
   assert.equal((await other.acquire("iss-4", "acp:chatgpt")).won, false, "another AI's claim never expires");
 });
+
+test("a finished run gives back its row on a goal, so the next run (a chained one, seconds later) can act at once", async () => {
+  const rows = new Map();
+  const run1 = memoryClaims(rows), run2 = memoryClaims(rows);
+  assert.equal((await run1.acquire("goal", "acp:claude")).won, true);
+  assert.equal((await run2.acquire("other", "acp:claude")).won, true);
+  assert.equal((await run2.acquire("goal", "acp:claude")).won, false, "inside the lease, a live run's row still fences others");
+  await run2.release!("goal");
+  assert.equal(rows.get("goal").run, run1.runId, "a run can't give back another run's row");
+  await run1.release!("goal");
+  assert.equal((await run2.acquire("goal", "acp:claude")).won, true, "after release the goal can be reviewed right away");
+});
+
+test("the database store releases with one delete filtered on the issue and its own run id", async () => {
+  const seen: { method: string; url: string }[] = [];
+  const f = (async (url: any, init: any) => { seen.push({ method: init.method, url: String(url) }); return new Response(null, { status: 204 }); }) as typeof fetch;
+  await supabaseClaims("https://x.supabase.co/", "k", f, "run-z").release!("iss-9");
+  assert.deepEqual(seen, [{ method: "DELETE", url: "https://x.supabase.co/rest/v1/acp_claims?issue_id=eq.iss-9&run_id=eq.run-z" }]);
+});
