@@ -76,8 +76,8 @@ export const ROSTER: readonly RosterAgent[] = Object.freeze([
   },
   {
     id: "researcher", name: "Researcher", section: "material", runsOn: "claude", monthlyCapUsd: 4,
-    role: "Researches markets, competitors and opportunities from public pages the task names, with sources.",
-    tools: ["firecrawl.scrape", "linear.comment"],
+    role: "Finds and researches markets, competitors and opportunities on the public web (search, then read the pages), with sources.",
+    tools: ["firecrawl.search", "firecrawl.scrape", "linear.comment"],
   },
   {
     id: "quartermaster", name: "Quartermaster", section: "material", runsOn: "claude", monthlyCapUsd: 4,
