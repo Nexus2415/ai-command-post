@@ -15,7 +15,7 @@ import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.t
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
-import { briefsFor } from "./briefs.ts";
+import { briefsFor, docsFor } from "./briefs.ts";
 import { estimateMessages, imageLinksBlock, IMAGE_TOKENS, imageUrlsIn, loadImages, type ImageFetch } from "./reference-images.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
@@ -89,6 +89,8 @@ export interface Deps {
   memory?: MemoryStore;
   /** Reads a repo's standing brief (its CLAUDE.md, src/briefs.ts). Unset = tasks get no brief. */
   repoBrief?: (repo: string) => Promise<string | null>;
+  /** A docs/*.md file from a repo, for the goal planner and reviewer (src/briefs.ts docsFor). */
+  repoDoc?: (repo: string, path: string) => Promise<string | null>;
   /** Downloads a reference image the owner linked (src/reference-images.ts). Unset = images are named, not shown. */
   images?: ImageFetch;
 }
@@ -402,7 +404,7 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
         ? goalPlanPrompt(d, lead, limit, false)
         : `You are ${AGENTS[lead].name}, the lead AI with command authority for this request. Break the owner's command into at most ${MAX_SUBTASKS} concrete sub-tasks and assign each to the best agent on the roster. Prefer fewer, well-scoped tasks. Include one independent review or challenge task when the stakes justify it.\n\nRoster (only these agents can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only:\n{"summary":"one paragraph plan",${TASKS_JSON}}`,
     },
-    await withImages(d, cmd.description, `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}`),
+    await withImages(d, cmd.description, `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoDoc)}`),
   ];
   if (goal && limit <= 0) {
     report.waiting.push(`${cmd.identifier}: goals are off (ACP_GOAL_MAX_TASKS is 0)`);
@@ -485,7 +487,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
   const room = Math.min(MAX_SUBTASKS, d.cfg.goalMaxTasks - steps.length);
   const messages: ChatMessage[] = [
     { role: "system", content: goalPlanPrompt(d, lead, Math.max(room, 0), true) },
-    await withImages(d, goal.description, `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}`),
+    await withImages(d, goal.description, `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}`),
   ];
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
   const out = await callModel(d, lead, goal, messages, PLAN_TOKENS);

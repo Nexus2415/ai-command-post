@@ -343,6 +343,22 @@ test("the planner and the step worker both get the standing brief of the repo th
   assert.ok(read.every((r) => r === "Nexus2415/arnexyia-city"), "only the named repo's brief is read");
 });
 
+test("the planner reads the spec a goal names; the step worker isn't sent it", async () => {
+  const store = new MemoryStore();
+  store.add({ title: "[Goal] Build the City office view", description: "Follow arnexyia-city docs/office-layout-spec.md exactly." });
+  const leadSeen: ChatMessage[][] = [];
+  const workerSeen: ChatMessage[][] = [];
+  const d = deps(store, { claude: scripted([planReply(1)], leadSeen), chatgpt: scripted([done("built")], workerSeen) },
+    { ACP_GITHUB_REPOS: "acme/app,Nexus2415/arnexyia-city" });
+  const read: string[] = [];
+  d.repoDoc = async (repo, path) => { read.push(`${repo}:${path}`); return "SPEC: seven rooms, Market Desk has no agent."; };
+  await tick(d);
+  await tick(d);
+  assert.match(leadSeen[0]![1]!.content, /Documents the goal names[\s\S]*arnexyia-city\/docs\/office-layout-spec\.md\nSPEC: seven rooms/);
+  assert.ok(!workerSeen[0]![1]!.content.includes("SPEC: seven rooms"), "workers read files themselves");
+  assert.deepEqual(read, ["Nexus2415/arnexyia-city:docs/office-layout-spec.md"]);
+});
+
 test("reference images (ARN-164): the lead and every step see the goal's pictures; budget counts them", async () => {
   const store = new MemoryStore();
   const pic = "https://uploads.linear.app/org/aaa/bbb";
