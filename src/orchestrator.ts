@@ -10,7 +10,7 @@ import type { Issue, TaskStore } from "./linear.ts";
 import type { ClaimStore } from "./claims.ts";
 import type { ActivityKind, ActivitySink } from "./activity.ts";
 import { ProviderError, type ChatMessage, type ModelClient } from "./providers.ts";
-import { currentDocumentReceipt, reviewFacts, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
+import { currentDocumentReceipt, markReadyForReview, reviewFacts, runTool, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
@@ -643,12 +643,15 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   // A shortcut becomes this task's one reply and goes through the normal finish below; anything unclear is a review.
   let preset: string | null = null;
   let reviewedHead: { sha: string; model: string } | undefined;
+  // ARN-211: the head the engine checked before the review; a PASS marks the PR Ready only while it is still the head.
+  let checkedHead: string | undefined;
   if (loop?.kind === "review" && !env.dryRun && tools.includes("github.pr_diff")) {
     const model = d.cfg.models[agent];
     const fullNote = `\n\n---\nDo a FULL review this round: the previous round was read by a different model, so call github.pr_diff WITHOUT "since" and read the whole pull request.`;
     try {
       const facts = await reviewFacts(env, loop.repo, Number(loop.pr.split("/").pop()));
       const pc = precheck(loop, facts, model);
+      checkedHead = facts.headSha;
       if (pc.kind === "verdict") preset = JSON.stringify({ final: pc.report, status: "done" });
       else {
         reviewedHead = { sha: facts.headSha, model };
@@ -760,6 +763,15 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
               ...(opts.goal ? { goal: { id: opts.goal.id, room: d.cfg.goalMaxTasks - opts.goal.stepCount - (handedOff.includes("Handed off to") ? 1 : 0) } } : {}),
             });
             if (fu.kind !== "none") reviewed = `\n\nReview loop: ${fu.note}`;
+            if (fu.kind === "ready" && loop?.kind === "review") {
+              try {
+                reviewed += checkedHead
+                  ? ` ${await markReadyForReview(env, loop.repo, Number(loop.pr.split("/").pop()), { branch: loop.branch, headSha: checkedHead })}`
+                  : " Left as a draft: the engine couldn't check the pull request's head before the review.";
+              } catch (e) {
+                reviewed += ` Left as a draft (${(e as Error).message}).`;
+              }
+            }
             // A review without a usable verdict, or one with rounds used up, waits for the owner.
             if (fu.kind === "owner" && loop?.kind === "review") status = "blocked";
           } catch (e) {
