@@ -9,6 +9,7 @@
   const AGENT_NAME = { chatgpt: "ChatGPT", claude: "Claude", codex: "Codex", gemini: "Gemini", perplexity: "Perplexity" };
   const ID_RE = /^ARN-[1-9]\d{0,8}$/;
   const GOAL_EXPLANATION = "Goal · write the outcome you want. The squadron plans it in at most 3 small steps and works them one at a time, as draft pull requests only. Spend caps and the Stop button still apply; merging stays with you.";
+  const OBJECTIVE_EXPLANATION = "Objective · write once what you want built. The squadron works it as a series of goals, one at a time, each planning the next from what you merged. Draft pull requests only; spend caps, the goal cap and the Stop button still apply; merging stays with you.";
   const QUESTION_EXPLANATION = "Submitting a question creates a Linear issue for an answer. It does not authorize agents to execute tools or change existing work.";
 
   // ---- pure helpers (unit-tested in test/console-ui.test.ts) ----
@@ -78,7 +79,7 @@
   function intakeBody(intent, text) {
     const t = String(text || "").trim();
     if (!t) throw new Error("Write something first.");
-    if (intent !== "command" && intent !== "question" && intent !== "goal") throw new Error("Pick Command, Goal or Question.");
+    if (intent !== "command" && intent !== "question" && intent !== "goal" && intent !== "objective") throw new Error("Pick Command, Goal, Objective or Question.");
     return { intent, text: t };
   }
   function errorMessage(status, body, what) {
@@ -357,9 +358,11 @@
       ? QUESTION_EXPLANATION
       : k === "goal"
         ? GOAL_EXPLANATION
-        : "Command · filed in Linear as a new command. The engine works it on a later run only while the engine is switched on; this page can't confirm that.";
-    $("cSend").textContent = k === "question" ? "Ask question" : k === "goal" ? "Start goal" : "Send command";
-    $("cPics").hidden = k !== "goal";
+        : k === "objective"
+          ? OBJECTIVE_EXPLANATION
+          : "Command · filed in Linear as a new command. The engine works it on a later run only while the engine is switched on; this page can't confirm that.";
+    $("cSend").textContent = k === "question" ? "Ask question" : k === "goal" ? "Start goal" : k === "objective" ? "Start objective" : "Send command";
+    $("cPics").hidden = k !== "goal" && k !== "objective";
   }
   // Goal reference pictures (ARN-164): at most 2, shrunk here to 1568 px on the longest side as JPEG, so a phone
   // photo stays small and the model reads it without scaling. The server checks and stores them in Linear.
@@ -393,7 +396,7 @@
     let body;
     try { body = intakeBody(intent, $("cText").value); } catch (e) { setMsg($("cSendMsg"), e.message, "warn"); return; }
     // One idempotency key per draft: a retry of the same text can't file a second issue.
-    const pics = intent === "goal" ? pickedPictures() : [];
+    const pics = intent === "goal" || intent === "objective" ? pickedPictures() : [];
     const draft = intent + "\n" + body.text + "\n" + pics.map(f => f.name + ":" + f.size).join(",");
     if (!pendingKey || pendingKey.draft !== draft) pendingKey = { draft, key: crypto.randomUUID() };
     body.idempotencyKey = pendingKey.key;
@@ -406,7 +409,7 @@
       }
       const ref = j.identifier;
       pendingKey = null;
-      setMsg($("cSendMsg"), (intent === "question" ? "Question received" : intent === "goal" ? "Goal received" : "Command received") + (ref ? " as " + ref : "") + (j && j.duplicate ? " (already filed earlier)" : "") + "." +
+      setMsg($("cSendMsg"), (intent === "question" ? "Question received" : intent === "goal" ? "Goal received" : intent === "objective" ? "Objective received" : "Command received") + (ref ? " as " + ref : "") + (j && j.duplicate ? " (already filed earlier)" : "") + "." +
         (intent === "question" ? "" : " Issue created; AI execution not verified yet."), "ok");
       if (api.isIssueId(ref)) {
         const b = el("button", "link", "Check status of " + ref); b.type = "button"; b.onclick = () => openThread(ref);

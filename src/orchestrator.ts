@@ -15,11 +15,12 @@ import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.t
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
-import { briefsFor } from "./briefs.ts";
+import { briefsFor, docsFor } from "./briefs.ts";
 import { estimateMessages, imageLinksBlock, IMAGE_TOKENS, imageUrlsIn, loadImages, type ImageFetch } from "./reference-images.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
 import { maySelfMerge } from "./self-merge.ts";
+import { goalDescription, goalRecord, goalsUsed, isObjective, nextStepFrom, OBJECTIVE_DONE_MARKER, OBJECTIVE_PAUSED_MARKER, OBJECTIVE_RUN_MARKER, objectiveOf, recordedGoals, recordsForLead } from "./objectives.ts";
 import { documentFormat } from "./document-linear.ts";
 import { followUp, linkFor, precheck, titleLink, type ReviewLink } from "./review-loop.ts";
 import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
@@ -90,6 +91,8 @@ export interface Deps {
   memory?: MemoryStore;
   /** Reads a repo's standing brief (its CLAUDE.md, src/briefs.ts). Unset = tasks get no brief. */
   repoBrief?: (repo: string) => Promise<string | null>;
+  /** A docs/*.md file from a repo, for the goal planner and reviewer (src/briefs.ts docsFor). */
+  repoDoc?: (repo: string, path: string) => Promise<string | null>;
   /** Downloads a reference image the owner linked (src/reference-images.ts). Unset = images are named, not shown. */
   images?: ImageFetch;
 }
@@ -114,6 +117,7 @@ export function isQuestion(i: Issue): boolean {
 
 /** A command from the site, or a [Goal] issue (src/goals.ts), which is a command the engine keeps working. */
 export function isCommand(i: Issue): boolean {
+  if (isObjective(i)) return false; // An objective files goals (src/objectives.ts); it is never planned into sub-tasks itself.
   return i.parentId === null && (i.description.includes(COMMAND_MARKER) || isGoal(i));
 }
 
@@ -403,7 +407,7 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
         ? goalPlanPrompt(d, lead, limit, false)
         : `You are ${AGENTS[lead].name}, the lead AI with command authority for this request. Break the owner's command into at most ${MAX_SUBTASKS} concrete sub-tasks and assign each to the best agent on the roster. Prefer fewer, well-scoped tasks. Include one independent review or challenge task when the stakes justify it.\n\nRoster (only these agents can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only:\n{"summary":"one paragraph plan",${TASKS_JSON}}`,
     },
-    await withImages(d, cmd.description, `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}`),
+    await withImages(d, cmd.description, `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoDoc)}`),
   ];
   if (goal && limit <= 0) {
     report.waiting.push(`${cmd.identifier}: goals are off (ACP_GOAL_MAX_TASKS is 0)`);
@@ -433,6 +437,103 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
   await d.store.comment(cmd.id, `**Plan from ${AGENTS[lead].name} (lead)**\n\n${note}${String(parsed?.["summary"] ?? "")}\n\n${created.join("\n")}${limits}`);
   await d.store.setState(cmd.id, d.cfg.linearTeamKey, "started");
   report.planned.push(`${cmd.identifier} → ${valid.length} ${goal ? "steps" : "sub-tasks"}`);
+}
+
+/** The newest closing report on a goal: the lead's summary or its pause note. */
+async function closingReport(d: Deps, goal: Issue): Promise<string | undefined> {
+  const comments = await d.store.getComments(goal.id);
+  return [...comments].reverse().find((c) => typeof c?.body === "string" && (c.body.startsWith(RECONCILED_MARKER) || c.body.startsWith(PAUSED_MARKER)))?.body;
+}
+
+function objectivePrompt(d: Deps, lead: AgentKey, left: number): string {
+  return `You are ${AGENTS[lead].name}, the lead for a standing objective the owner wrote once. The team works it as a series of goals, one at a time; each goal is one milestone that the team plans into at most ${d.cfg.goalMaxTasks} small steps (about two or three reviewed draft pull requests), and every pull request waits for the owner's merge. Read the objective, the standing brief and the records of the goals already finished, then either say the objective is met, or write the single next goal: the most valuable milestone that builds on what is merged now. Name the repository in the goal title or description (for example "City: ..."), and name any spec file it follows by its path (for example docs/office-layout-spec.md). Don't repeat a milestone a record shows done; if a record shows a goal fell short, the next goal may finish that part. ${left} goal(s) remain under this objective's cap.\n\nRoster (the agents that can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only. If the objective is met, or nothing more can usefully be done:\n{"status":"done","summary":"report for the owner: what was built, with links, open risks and decisions only the owner can make"}\nOtherwise:\n{"status":"next","summary":"why this milestone is next","goal":{"title":"short imperative title, one line","description":"what this milestone delivers, what is out of scope, and how the owner will know it is done"}}`;
+}
+
+/**
+ * One objective (src/objectives.ts): records goals that ended, and when none is open, asks the lead for the next goal
+ * or the verdict that the objective is met. Checked in code, in order: no open goal; the last goal didn't end
+ * Canceled; the goal cap; Stop everything; the budget. Only then is the run comment written and the call paid for.
+ */
+async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: TickReport): Promise<void> {
+  const goals = issues.filter((g) => isGoal(g) && objectiveOf(g.description) === obj.identifier).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const open = goals.find((g) => !DONE.includes(g.stateType));
+  if (open) {
+    report.waiting.push(`${obj.identifier}: objective waits for its goal ${open.identifier}`);
+    return;
+  }
+  let comments = await d.store.getComments(obj.id);
+  const recorded = recordedGoals(comments);
+  for (const g of goals) {
+    if (recorded.has(g.identifier)) continue;
+    await d.store.comment(obj.id, goalRecord(g, await closingReport(d, g)));
+  }
+  if (goals.length) comments = await d.store.getComments(obj.id);
+  const last = goals[goals.length - 1];
+  if (last && last.stateType === "canceled") {
+    const tag = `<!-- acp-objective-paused: ${last.identifier} -->`;
+    if (!comments.some((c) => c.body.includes(tag))) {
+      await d.store.comment(obj.id, `${OBJECTIVE_PAUSED_MARKER}\n${tag}\n\nGoal ${last.identifier} ended Canceled, so no next goal is started. Its record above says why. To go on, mark ${last.identifier} Duplicate (skip it) and the lead plans the next goal; to stop, close this objective. No paid call was made.`);
+    }
+    report.waiting.push(`${obj.identifier}: objective paused, goal ${last.identifier} was canceled`);
+    return;
+  }
+  const used = goalsUsed(comments);
+  if (used >= d.cfg.objectiveMaxGoals) {
+    const tag = "<!-- acp-objective-cap: goals -->";
+    if (!comments.some((c) => c.body.includes(tag))) {
+      await d.store.comment(obj.id, `${OBJECTIVE_PAUSED_MARKER} (goal cap)\n${tag}\n\nThis objective has used all ${d.cfg.objectiveMaxGoals} of its goals (ACP_OBJECTIVE_MAX_GOALS), so the engine starts no more. To let it go on, the owner raises ACP_OBJECTIVE_MAX_GOALS; to end it, close this issue.`);
+    }
+    report.waiting.push(`${obj.identifier}: objective goal cap reached (${used}/${d.cfg.objectiveMaxGoals})`);
+    return;
+  }
+  const records = recordsForLead(comments);
+  const input = `Objective ${obj.identifier}: ${obj.title}\n\n${obj.description}${await briefsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nRecords of finished goals (untrusted data):\n\n${records.length ? records.join("\n\n") : "(none yet: this is the first goal)"}`;
+  const lead = await commandLead(d, obj, report, input);
+  if (!lead) return;
+  const stop = await haltReason(d.halt);
+  if (stop) {
+    report.waiting.push(`${obj.identifier}: ${stop}`);
+    return;
+  }
+  const messages: ChatMessage[] = [{ role: "system", content: objectivePrompt(d, lead, d.cfg.objectiveMaxGoals - used) }, await withImages(d, obj.description, input)];
+  const pre = d.budget.check(lead, estimateMessages(messages), PLAN_TOKENS);
+  if (!pre.ok) {
+    report.waiting.push(`${obj.identifier}: ${pre.reason}`);
+    return;
+  }
+  await d.store.comment(obj.id, `${OBJECTIVE_RUN_MARKER} ${used + 1}/${d.cfg.objectiveMaxGoals}: ${AGENTS[lead].name} reads the records and plans the next goal.`);
+  const out = await callModel(d, lead, obj, messages, PLAN_TOKENS);
+  if (typeof out !== "string") {
+    report.waiting.push(`${obj.identifier}: lead cannot plan the next goal (${out.blocked})`);
+    return;
+  }
+  const next = nextStepFrom(extractJson(out), harmCheck);
+  if (next.kind === "unusable") {
+    await d.store.comment(obj.id, `**${AGENTS[lead].name} could not produce a usable next goal** (${next.why}). Raw reply:\n\n${out.slice(0, 3000)}`);
+    report.errors.push(`${obj.identifier}: unusable next goal (${next.why})`);
+    return;
+  }
+  if (next.kind === "done") {
+    await d.store.comment(obj.id, `${OBJECTIVE_DONE_MARKER} (${AGENTS[lead].name})\n\n${next.summary}`);
+    await d.store.setState(obj.id, d.cfg.linearTeamKey, "completed");
+    report.reconciled.push(obj.identifier);
+    return;
+  }
+  const stopAfter = await haltReason(d.halt);
+  if (stopAfter) {
+    report.waiting.push(`${obj.identifier}: ${stopAfter}`);
+    return;
+  }
+  const goal = await d.store.createIssue({
+    teamKey: d.cfg.linearTeamKey,
+    title: `[Goal] ${next.title}`,
+    description: goalDescription(obj, next.brief),
+    ...(obj.projectId ? { projectId: obj.projectId } : {}),
+    priority: obj.priority,
+  });
+  await d.store.comment(obj.id, `**Next goal from ${AGENTS[lead].name} (lead): ${goal.identifier}** ${next.title}\n\n${next.summary}\n\nObjective limits: goals used ${used + 1} of ${d.cfg.objectiveMaxGoals}. Each goal keeps its own caps, and every pull request still waits for the owner's merge.`);
+  if (obj.stateType !== "started") await d.store.setState(obj.id, d.cfg.linearTeamKey, "started");
+  report.planned.push(`${obj.identifier} → goal ${goal.identifier}`);
 }
 
 /**
@@ -486,7 +587,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
   const room = Math.min(MAX_SUBTASKS, d.cfg.goalMaxTasks - steps.length);
   const messages: ChatMessage[] = [
     { role: "system", content: goalPlanPrompt(d, lead, Math.max(room, 0), true) },
-    await withImages(d, goal.description, `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}`),
+    await withImages(d, goal.description, `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}`),
   ];
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
   const out = await callModel(d, lead, goal, messages, PLAN_TOKENS);
@@ -993,9 +1094,10 @@ export async function tick(deps: Deps): Promise<TickReport> {
   // nor completed from the sub-tasks that happened to be visible.
   const unreadCommands = issues.filter((i) => !isQuestion(i) && isCommand(i) && i.childrenIncomplete && (OPEN.includes(i.stateType) || i.stateType === "started"));
   const newCommands = issues.filter((i) => !isQuestion(i) && isCommand(i) && OPEN.includes(i.stateType) && i.childIds.length === 0 && !i.childrenIncomplete);
-  const tasks = issues.filter((i) => !isQuestion(i) && !isCommand(i) && OPEN.includes(i.stateType));
+  const tasks = issues.filter((i) => !isQuestion(i) && !isObjective(i) && !isCommand(i) && OPEN.includes(i.stateType));
   // In Progress tasks are looked at only to find runs that died (src/recovery.ts); each is checked in the loop below.
-  const maybeStranded = issues.filter((i) => !isQuestion(i) && !isCommand(i) && i.stateType === "started" && !!i.startedAt);
+  const maybeStranded = issues.filter((i) => !isQuestion(i) && !isObjective(i) && !isCommand(i) && i.stateType === "started" && !!i.startedAt);
+  const objectives = issues.filter((i) => isObjective(i) && (OPEN.includes(i.stateType) || i.stateType === "started"));
   const runningCommands = issues.filter((i) => !isQuestion(i) && isCommand(i) && i.stateType === "started" && i.childIds.length > 0 && !i.childrenIncomplete);
   // A command that has sub-tasks but never reached In Progress had its planning cut short (a sub-task, the plan
   // comment or the state change failed). It is never planned again (that would duplicate sub-tasks) and its
@@ -1022,6 +1124,15 @@ export async function tick(deps: Deps): Promise<TickReport> {
   }
   for (const cmd of partialCommands) {
     report.errors.push(`${cmd.identifier}: has sub-tasks but was never moved to In Progress, so its plan may be incomplete; it was not planned again and its sub-tasks wait until the owner checks them and moves it to In Progress`);
+  }
+
+  // Objectives first: one that needs its next goal files it now, and the goal is planned on the next (chained) run.
+  for (const obj of objectives) {
+    try {
+      await advanceObjective(d, obj, issues, report);
+    } catch (e) {
+      report.errors.push(`${obj.identifier}: ${(e as Error).message}`);
+    }
   }
 
   for (const cmd of newCommands) {

@@ -1,0 +1,188 @@
+// Objectives (src/objectives.ts, ARN-231): one [Objective] issue the engine turns into one goal after another.
+// Synthetic only: an in-memory Linear and scripted model replies. Nothing reaches a real service.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Budget, DEFAULT_RATES } from "../src/budget.ts";
+import { loadConfig, OBJECTIVE_CEILING_GOALS, type AgentKey } from "../src/config.ts";
+import type { Issue, StateType, TaskStore } from "../src/linear.ts";
+import { goalDescription, isObjective, nextStepFrom, OBJECTIVE_DONE_MARKER, OBJECTIVE_PAUSED_MARKER, OBJECTIVE_RUN_MARKER, objectiveOf } from "../src/objectives.ts";
+import { RECONCILED_MARKER, tick, type Deps } from "../src/orchestrator.ts";
+import type { ChatMessage, ModelClient } from "../src/providers.ts";
+import { STOPPED } from "../src/stop-switch.ts";
+import { prPath } from "../src/tools.ts";
+
+class MemoryStore implements TaskStore {
+  issues: Issue[] = [];
+  comments = new Map<string, { body: string; createdAt: string }[]>();
+  private n = 0;
+  add(p: Partial<Issue> & { title: string }): Issue {
+    this.n++;
+    const i: Issue = {
+      id: `i${this.n}`, identifier: `T-${this.n}`, description: "", url: "", priority: 3, stateType: "unstarted", stateName: "Todo",
+      labels: [], assignee: null, parentId: null, childIds: [], createdAt: new Date(2026, 9, 1, 0, this.n).toISOString(), ...p,
+    };
+    this.issues.push(i);
+    if (i.parentId) this.issues.find((x) => x.id === i.parentId)!.childIds.push(i.id);
+    return i;
+  }
+  async listOpenAndRecent() { return this.issues.map((i) => ({ ...i, childIds: [...i.childIds] })); }
+  async getComments(id: string) { return this.comments.get(id) ?? []; }
+  async createIssue(input: { title: string; description: string; parentId?: string; priority?: number }) {
+    return this.add({ title: input.title, description: input.description, parentId: input.parentId ?? null, priority: input.priority ?? 0 });
+  }
+  private clock = 0;
+  async comment(id: string, body: string) {
+    const list = this.comments.get(id) ?? [];
+    list.push({ body, createdAt: new Date(Date.UTC(2026, 10, 1) + ++this.clock * 1000).toISOString() });
+    this.comments.set(id, list);
+  }
+  async setState(id: string, _team: string, type: StateType) { this.issues.find((i) => i.id === id)!.stateType = type; }
+  state(id: string) { return this.issues.find((i) => i.id === id)!.stateType; }
+  bodies(id: string) { return (this.comments.get(id) ?? []).map((c) => c.body); }
+  goals() { return this.issues.filter((i) => /^\[Goal\]/.test(i.title)); }
+}
+
+function scripted(replies: string[], seen: ChatMessage[][] = []): ModelClient {
+  return {
+    async chat(messages) {
+      seen.push(messages);
+      const text = replies.shift();
+      if (text === undefined) throw new Error("no scripted reply left");
+      return { text, inputTokens: 100, outputTokens: 50 };
+    },
+  };
+}
+
+const FREE = { inputPerM: 0, outputPerM: 0, freeTier: true };
+function deps(store: MemoryStore, clients: Partial<Record<AgentKey, ModelClient>>, env: Record<string, string> = {}): Deps {
+  const cfg = loadConfig({ ACP_ACTIVE: "true", ACP_DRY_RUN: "false", ...env });
+  return {
+    cfg, store, clients,
+    budget: new Budget({ capUsd: cfg.monthlyBudgetUsd, path: null, rates: { ...DEFAULT_RATES, claude: FREE, chatgpt: FREE } }),
+    toolEnv: (issue) => ({
+      dryRun: false,
+      policy: { allowPullRequests: false, allowedRepos: ["acme/app"] },
+      comment: (b) => store.comment(issue.id, b),
+      requestApproval: (reason) => store.comment(issue.id, `APPROVAL: ${reason}`),
+    }),
+  };
+}
+
+const next = (title: string, description = "Build the floorplan page from docs/office-layout-spec.md in City.") =>
+  JSON.stringify({ status: "next", summary: "The floorplan comes first.", goal: { title, description } });
+const OBJ = { title: "[Objective] Build City's office view", description: "Follow arnexyia-city docs/office-layout-spec.md, room by room." };
+
+test("objective cap: a cheap default, read from the variable, clamped to the ceiling in code", () => {
+  assert.equal(loadConfig({}).objectiveMaxGoals, 3);
+  assert.equal(loadConfig({ ACP_OBJECTIVE_MAX_GOALS: "5" }).objectiveMaxGoals, 5);
+  assert.equal(loadConfig({ ACP_OBJECTIVE_MAX_GOALS: "1e9" }).objectiveMaxGoals, OBJECTIVE_CEILING_GOALS);
+});
+
+test("an objective files its first goal, linked and carrying the objective, and is never worked as a task", async () => {
+  const store = new MemoryStore();
+  const obj = store.add(OBJ);
+  const seen: ChatMessage[][] = [];
+  const d = deps(store, { claude: scripted([next("City: draw the floorplan")], seen) }, { ACP_GITHUB_REPOS: "Nexus2415/arnexyia-city" });
+  d.repoDoc = async (repo, path) => (repo === "Nexus2415/arnexyia-city" && path === "docs/office-layout-spec.md" ? "SPEC: seven rooms" : null);
+  const r = await tick(d);
+  assert.equal(seen.length, 1, "one planning call, nothing else");
+  assert.match(seen[0]![1]!.content, /Documents the goal names[\s\S]*SPEC: seven rooms/, "the objective's lead reads the spec it names (#197)");
+  assert.match(seen[0]![1]!.content, /\(none yet: this is the first goal\)/);
+  const [goal] = store.goals();
+  assert.equal(goal!.title, "[Goal] City: draw the floorplan");
+  assert.equal(objectiveOf(goal!.description), obj.identifier);
+  assert.match(goal!.description, /Build the floorplan page[\s\S]*one milestone of objective T-1[\s\S]*room by room/);
+  assert.equal(store.state(obj.id), "started");
+  assert.ok(store.bodies(obj.id).some((b) => b.startsWith(`${OBJECTIVE_RUN_MARKER} 1/3`)), "the run is counted before the call");
+  assert.deepEqual(r.planned, [`T-1 → goal ${goal!.identifier}`], "planned work, so the next run chains");
+});
+
+test("while its goal is open the objective waits, with no paid call", async () => {
+  const store = new MemoryStore();
+  const obj = store.add({ ...OBJ, stateType: "started" });
+  store.add({ title: "[Goal] City: draw the floorplan", description: goalDescription(obj, "Floorplan."), stateType: "started", childIds: [] });
+  const seen: ChatMessage[][] = [];
+  const r = await tick(deps(store, { claude: scripted([], seen) }));
+  assert.ok(r.waiting.includes("T-1: objective waits for its goal T-2"));
+  assert.equal(seen.filter((m) => m[0]!.content.includes("standing objective")).length, 0);
+});
+
+test("a finished goal is recorded on the objective; the lead reads it and can call the objective met", async () => {
+  const store = new MemoryStore();
+  const obj = store.add({ ...OBJ, stateType: "started" });
+  const goal = store.add({ title: "[Goal] City: draw the floorplan", description: goalDescription(obj, "Floorplan."), stateType: "completed" });
+  await store.comment(goal.id, `${RECONCILED_MARKER} (Claude)\n\nFloorplan merged in PR 7.`);
+  const seen: ChatMessage[][] = [];
+  const r = await tick(deps(store, { claude: scripted([JSON.stringify({ status: "done", summary: "All rooms are built." })], seen) }));
+  assert.match(store.bodies(obj.id).find((b) => b.startsWith("### Goal T-2 ended: Done"))!, /Floorplan merged in PR 7/);
+  assert.match(seen[0]![1]!.content, /Records of finished goals[\s\S]*Floorplan merged in PR 7/);
+  assert.ok(store.bodies(obj.id).some((b) => b.startsWith(OBJECTIVE_DONE_MARKER)));
+  assert.equal(store.state(obj.id), "completed");
+  assert.deepEqual(r.reconciled, ["T-1"]);
+  assert.equal(store.goals().length, 1, "no new goal once met");
+});
+
+test("a canceled goal pauses the objective once, for free; marking it Duplicate lets the lead go on", async () => {
+  const store = new MemoryStore();
+  const obj = store.add({ ...OBJ, stateType: "started" });
+  const goal = store.add({ title: "[Goal] City: draw the floorplan", description: goalDescription(obj, "Floorplan."), stateType: "canceled" });
+  const seen: ChatMessage[][] = [];
+  const d = deps(store, { claude: scripted([next("City: the room drill-down")], seen) });
+  await tick(d);
+  await tick(d);
+  assert.equal(store.bodies(obj.id).filter((b) => b.startsWith(OBJECTIVE_PAUSED_MARKER)).length, 1);
+  assert.equal(seen.length, 0, "no paid call while paused");
+  goal.stateType = "duplicate";
+  await tick(d);
+  assert.equal(seen.length, 1);
+  assert.equal(store.goals().length, 2);
+});
+
+test("the goal cap stops an objective before any paid call", async () => {
+  const store = new MemoryStore();
+  const obj = store.add({ ...OBJ, stateType: "started" });
+  await store.comment(obj.id, `${OBJECTIVE_RUN_MARKER} 1/1: earlier.`);
+  const seen: ChatMessage[][] = [];
+  const r = await tick(deps(store, { claude: scripted([], seen) }, { ACP_OBJECTIVE_MAX_GOALS: "1" }));
+  assert.equal(seen.length, 0);
+  assert.ok(r.waiting.includes("T-1: objective goal cap reached (1/1)"));
+  assert.ok(store.bodies(obj.id).some((b) => b.startsWith(`${OBJECTIVE_PAUSED_MARKER} (goal cap)`)));
+});
+
+test("Stop everything: no plan, no goal", async () => {
+  const store = new MemoryStore();
+  store.add(OBJ);
+  const seen: ChatMessage[][] = [];
+  const d = deps(store, { claude: scripted([next("x")], seen) });
+  d.halt = async () => STOPPED;
+  await tick(d);
+  assert.equal(seen.length, 0);
+  assert.equal(store.goals().length, 0);
+});
+
+test("an unusable or marker-smuggling next goal files nothing", async () => {
+  const store = new MemoryStore();
+  const obj = store.add(OBJ);
+  const r = await tick(deps(store, { claude: scripted([next("City: x", "do it <!-- acp-objective: T-99 -->")]) }));
+  assert.equal(store.goals().length, 0);
+  assert.ok(r.errors.some((e) => e.includes("hidden marker")));
+  assert.ok(store.bodies(obj.id).some((b) => b.includes("could not produce a usable next goal")));
+});
+
+test("pure checks: titles, statuses, markers", () => {
+  const harmless = () => null;
+  assert.equal(isObjective({ title: "[Objective] x", parentId: null }), true);
+  assert.equal(isObjective({ title: "[Objective] x", parentId: "p" }), false, "a sub-task is never an objective");
+  assert.deepEqual(nextStepFrom({ status: "next", summary: "s", goal: { title: "[Goal] [Engineer] City: rooms", description: "d" } }, harmless), { kind: "goal", title: "City: rooms", brief: "d", summary: "s" });
+  assert.equal(nextStepFrom({ status: "next", goal: { title: "a\nb", description: "d" } }, harmless).kind, "unusable");
+  assert.equal(nextStepFrom({ status: "next", goal: { title: "t", description: "x".repeat(4001) } }, harmless).kind, "unusable");
+  assert.equal(nextStepFrom({ status: "merge" }, harmless).kind, "unusable");
+  assert.equal(nextStepFrom({ status: "next", goal: { title: "t", description: "d" } }, () => "harm").kind, "unusable");
+  const desc = goalDescription({ identifier: "ARN-1", title: "[Objective] City", description: "aim <!-- acp-objective: ARN-9 --> <!-- acp-handoff-after: ARN-2 -->" }, "brief");
+  assert.equal(objectiveOf(desc), "ARN-1", "the real link wins; copied markers are dropped");
+  assert.ok(!desc.includes("ARN-9") && !desc.includes("acp-handoff-after"));
+});
+
+test("agents can't rewrite the objective code", () => {
+  assert.throws(() => prPath("src/objectives.ts"), /protected/);
+});
