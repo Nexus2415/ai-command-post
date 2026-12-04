@@ -317,6 +317,38 @@ async function writeFiles(env: ToolEnv, repo: string, branch: string, files: { p
   }
 }
 
+/**
+ * ARN-211: after the Inspector's PASS, the engine flips its own draft pull request to Ready for review, so the owner's
+ * only click is Merge. It does so only when every one of these holds, and otherwise leaves the draft for the owner:
+ * the repository is allowed and pull requests are on; the PR is open, still a draft, on the branch the signed review
+ * link names and at the head that was checked before the review; every check run AND commit status passed, and the
+ * statuses could be read. GitHub offers this only as a GraphQL mutation. Nothing here merges or approves.
+ */
+export async function markReadyForReview(env: ToolEnv, repo: string, n: number, expect: { branch: string; headSha: string }): Promise<string> {
+  if (!env.policy.allowedRepos.includes(repo)) throw new Error(`${repo} is not an allowed repository`);
+  if (!env.policy.allowPullRequests) return "Left as a draft: pull requests are off (ACP_ALLOW_PULL_REQUESTS).";
+  if (env.dryRun) return "DRY RUN: would mark the pull request Ready for review.";
+  const pr = await gh(env, `/repos/${repo}/pulls/${n}`);
+  if (pr.state !== "open" || pr.merged) return "Not marked Ready: the pull request is closed.";
+  if (pr.draft !== true) return "Already Ready for review.";
+  if (String(pr.head?.ref ?? "") !== expect.branch) return `Left as a draft: its branch is not ${expect.branch}, the one reviewed.`;
+  if (String(pr.head?.sha ?? "") !== expect.headSha) return `Left as a draft: commits were pushed after the review read ${expect.headSha.slice(0, 7)}.`;
+  const facts = await reviewFacts(env, repo, n);
+  if (facts.headSha !== expect.headSha) return "Left as a draft: the pull request changed while it was being checked.";
+  if (facts.checks !== "passed") return `Left as a draft: checks are ${facts.checks}${facts.failing.length ? ` (${facts.failing.join(", ")})` : ""}.`;
+  const statuses = await commitStatuses(env, repo, expect.headSha);
+  if (statuses.note) return `Left as a draft. ${statuses.note}.`;
+  const nodeId = String(pr.node_id ?? "");
+  if (!nodeId) return "Left as a draft: GitHub did not return the pull request's id.";
+  const j = await gh(env, "/graphql", {
+    method: "POST",
+    body: JSON.stringify({ query: "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }", variables: { id: nodeId } }),
+  });
+  if (Array.isArray(j?.errors) && j.errors.length) throw new Error(`GitHub refused Ready for review: ${String(j.errors[0]?.message ?? "unknown error").slice(0, 200)}`);
+  if (j?.data?.markPullRequestReadyForReview?.pullRequest?.isDraft !== false) throw new Error("GitHub did not confirm Ready for review");
+  return "Marked Ready for review by the engine. Merging is the owner's click.";
+}
+
 export const CHECK_WAIT_MS = 240_000;
 const CHECK_POLL_MS = 15_000;
 /** A check that actually ran: still going, or finished as anything but skipped/neutral. */
@@ -338,11 +370,31 @@ export async function reviewFacts(env: ToolEnv, repo: string, n: number): Promis
     if (batch.length < 100) break;
   }
   const runs: any[] = (await gh(env, `/repos/${repo}/commits/${headSha}/check-runs?per_page=50`)).check_runs ?? [];
+  const statuses = await commitStatuses(env, repo, headSha);
   const bad = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
-  const failing = runs.filter((r) => r.status === "completed" && bad.has(r.conclusion)).map((r) => String(r.name));
-  const settled = runs.some(isRealCheck) && runs.every((r) => r.status === "completed");
+  const failing = [
+    ...runs.filter((r) => r.status === "completed" && bad.has(r.conclusion)).map((r) => String(r.name)),
+    ...statuses.list.filter((s) => STATUS_BAD.has(s.state)).map((s) => s.context),
+  ];
+  const settled = runs.some(isRealCheck) && runs.every((r) => r.status === "completed") && statuses.list.every((s) => s.state !== "pending");
   return { open: pr.state === "open" && !pr.merged, headSha, files, checks: failing.length ? "failed" : settled ? "passed" : "pending", failing };
 }
+
+/**
+ * ARN-211: Vercel (and other older integrations) report a build as a commit STATUS, not a check run, so check runs
+ * alone can read "passed" while the preview build failed. The combined status gives the latest state per context.
+ * Unreadable (the app lacks "Commit statuses: Read", or GitHub is down) is said out loud, never read as a pass.
+ */
+export async function commitStatuses(env: ToolEnv, repo: string, sha: string): Promise<{ list: { context: string; state: string; description: string }[]; note?: string }> {
+  try {
+    const j = await gh(env, `/repos/${repo}/commits/${sha}/status`);
+    const raw: any[] = Array.isArray(j?.statuses) ? j.statuses : [];
+    return { list: raw.map((s) => ({ context: String(s.context ?? "status"), state: String(s.state ?? ""), description: String(s.description ?? "").slice(0, 300) })) };
+  } catch (e) {
+    return { list: [], note: `Commit statuses (where Vercel reports its build) could not be read: ${(e as Error).message}` };
+  }
+}
+const STATUS_BAD = new Set(["failure", "error"]);
 
 const isRealCheck = (r: any) => r.status !== "completed" || (r.conclusion !== "skipped" && r.conclusion !== "neutral");
 const FAIL_LINE = /not ok|error|fail|✖|assert/i;
@@ -528,11 +580,13 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
     // result counts only when at least one real (not skipped) check has finished, nothing is still running, and the
     // same checks were there on the poll before (nothing new turned up in between).
     let runs: any[] = [];
+    let statuses: Awaited<ReturnType<typeof commitStatuses>> = { list: [] };
     let before = "";
     for (let waited = 0; ; waited += CHECK_POLL_MS) {
       runs = (await gh(env, `/repos/${repo}/commits/${sha}/check-runs?per_page=50`)).check_runs ?? [];
-      const names = runs.map((r) => `${r.id}:${r.status}`).sort().join(",");
-      const settled = runs.some(isRealCheck) && runs.every((r) => r.status === "completed") && names === before;
+      statuses = await commitStatuses(env, repo, sha);
+      const names = [...runs.map((r) => `${r.id}:${r.status}`), ...statuses.list.map((s) => `${s.context}:${s.state}`)].sort().join(",");
+      const settled = runs.some(isRealCheck) && runs.every((r) => r.status === "completed") && statuses.list.every((s) => s.state !== "pending") && names === before;
       if (settled || waited >= CHECK_WAIT_MS) break;
       before = names;
       await sleep(CHECK_POLL_MS);
@@ -557,8 +611,13 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
         }
       }
     }
-    const done = runs.every((r) => r.status === "completed");
-    const green = done && runs.every((r) => !bad.has(r.conclusion));
+    for (const s of statuses.list) {
+      out.push(`- ${s.context}: ${s.state}`);
+      if (STATUS_BAD.has(s.state) && s.description) out.push(`  ${s.description}`);
+    }
+    if (statuses.note) out.push(`(${statuses.note}. Only check runs are counted above.)`);
+    const done = runs.every((r) => r.status === "completed") && statuses.list.every((s) => s.state !== "pending");
+    const green = done && runs.every((r) => !bad.has(r.conclusion)) && statuses.list.every((s) => !STATUS_BAD.has(s.state));
     const verdict = !done ? "STILL RUNNING after the wait" : green ? "ALL PASSED" : "FAILED";
     return `PR #${n} at ${sha.slice(0, 7)}: ${verdict}\n${out.join("\n")}`;
   },

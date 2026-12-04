@@ -227,6 +227,35 @@ test("engine: failing checks decide a review with no model call; passing checks 
   }
 });
 
+test("engine: an Inspector PASS marks the draft Ready for review at the checked head; a moved head stays a draft (ARN-211)", async () => {
+  const head = "c".repeat(40);
+  for (const [prHead, ready] of [[head, true], ["d".repeat(40), false]] as const) {
+    const posts: string[] = [];
+    let prReads = 0;
+    const gh = (async (url: string, init: RequestInit = {}) => {
+      const u = new URL(url);
+      if ((init.method ?? "GET") !== "GET") posts.push(u.pathname);
+      // The first read is the precheck; later reads see the head as it stands when the PASS lands.
+      if (u.pathname.endsWith("/pulls/7")) return Response.json({ title: "x", state: "open", draft: true, node_id: "PR_7", head: { ref: "acp/arn-10-page", sha: prReads++ === 0 ? head : prHead } });
+      if (u.pathname.endsWith("/pulls/7/files")) return Response.json([{ filename: "src/a.ts" }]);
+      if (u.pathname.endsWith("/check-runs")) return Response.json({ check_runs: [{ name: "validate", status: "completed", conclusion: "success" }] });
+      if (u.pathname.endsWith("/status")) return Response.json({ statuses: [{ context: "Vercel", state: "success" }] });
+      if (u.pathname === "/graphql") return Response.json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+    const store = new MemoryStore();
+    const rev = store.add({ title: reviewTitle("ARN-10", 1) });
+    await store.comment(rev.id, signComment(SECRET, "link", rev.id, linkLine(link())));
+    const d = deps(store, { claude: scripted([final("Looks right.\nVerdict: PASS")]) });
+    d.toolEnv = (issue) => ({ githubToken: "t", f: gh, dryRun: false, policy: { allowPullRequests: true, allowedRepos: ["Nexus2415/arnexyia-city"] }, comment: (b) => store.comment(issue.id, b), requestApproval: async () => {} });
+    await tick(d);
+    const result = store.bodies(rev.id).join("\n");
+    assert.match(result, /Inspector verdict: PASS/);
+    assert.deepEqual(posts, ready ? ["/graphql"] : [], "the only write is the Ready flip; never a merge");
+    assert.match(result, ready ? /Marked Ready for review by the engine/ : /Left as a draft: commits were pushed after the review/);
+  }
+});
+
 // ---------- the board ----------
 
 test("board: each task shows its newest loop step", () => {
