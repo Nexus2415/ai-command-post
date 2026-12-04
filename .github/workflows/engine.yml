@@ -52,6 +52,9 @@ jobs:
           # The owner's choice to count real cost instead of the estimate (ARN-172/ARN-206). Off unless set to true.
           ACP_SETTLE_ACTUAL_USAGE: ${{ vars.ACP_SETTLE_ACTUAL_USAGE || 'false' }}
           ACP_ALLOW_PULL_REQUESTS: ${{ vars.ACP_ALLOW_PULL_REQUESTS || 'false' }}
+          # ARN-232: the engine merges Nexus2415/arnexyia-city pull requests (only that repo, fixed in src/self-merge.ts)
+          # after checks pass and the Inspector says PASS. Set the variable to false to switch it off; it can't widen it.
+          ACP_CITY_SELF_MERGE: ${{ vars.ACP_CITY_SELF_MERGE || 'true' }}
           ACP_MAX_STEPS: ${{ vars.ACP_MAX_STEPS || '6' }}
           # Goal caps (src/goals.ts): most steps and most engine runs one [Goal] issue may use. Code caps them at 25 and 50.
           ACP_GOAL_MAX_TASKS: ${{ vars.ACP_GOAL_MAX_TASKS || '6' }}
