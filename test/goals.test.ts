@@ -411,3 +411,27 @@ test("ARN-225: with the claim store on, a goal is reviewed by the very next run 
   assert.equal(store.state(goal.id), "completed");
   assert.equal(rows.has(goal.id), false, "the goal's row was given back when the run ended");
 });
+
+test("ARN-238: lead plans get 8,000 tokens and skip the cache write; workers keep the cache; a cut-off plan says so", async () => {
+  const store = new MemoryStore();
+  store.add({ title: "[Goal] Build City rooms", description: "Three steps." });
+  const opts: { maxOutputTokens: number; cache?: boolean }[] = [];
+  const replies = [planReply(1), done("Built.")];
+  const client = (truncated: boolean): ModelClient => ({
+    async chat(_messages, o) {
+      opts.push(o);
+      return { text: replies.shift()!, inputTokens: 100, outputTokens: 50, truncated };
+    },
+  });
+  await tick(deps(store, { claude: client(false), chatgpt: client(false) }));
+  assert.deepEqual(opts[0], { maxOutputTokens: 8_000, cache: false }, "the plan: room for every step, no cache write");
+  await tick(deps(store, { claude: client(false), chatgpt: client(false) }));
+  assert.equal(opts[1]!.cache, undefined, "a worker's multi-reply loop keeps the prompt cache");
+
+  const cut = new MemoryStore();
+  const g = cut.add({ title: "[Goal] Long plan", description: "x" });
+  replies.splice(0, replies.length, '{"summary":"Three steps","tasks":[{"agent":"chatgpt","title":"Step 1","descr');
+  const r = await tick(deps(cut, { claude: client(true) }));
+  assert.deepEqual(r.errors, ["T-1: unusable plan (reply cut off at the output limit)"]);
+  assert.ok(cut.bodies(g.id).some((b) => b.includes("The reply was cut off at the 8000-token limit.")));
+});
