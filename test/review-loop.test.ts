@@ -256,6 +256,46 @@ test("engine: an Inspector PASS marks the draft Ready for review at the checked 
   }
 });
 
+test("engine: in City only, an Inspector PASS then merges at the reviewed head; Command Post never (ARN-232)", async () => {
+  const head = "c".repeat(40);
+  for (const repo of ["Nexus2415/arnexyia-city", "Nexus2415/ai-command-post"] as const) {
+    for (const off of [false, true]) {
+      const writes: { method: string; path: string; body?: any }[] = [];
+      let draft = true;
+      const gh = (async (url: string, init: RequestInit = {}) => {
+        const u = new URL(url);
+        const method = init.method ?? "GET";
+        if (method !== "GET") writes.push({ method, path: u.pathname, ...(init.body ? { body: JSON.parse(String(init.body)) } : {}) });
+        if (u.pathname.endsWith("/pulls/7")) return Response.json({ state: "open", draft, node_id: "PR_7", user: { type: "Bot" }, base: { ref: "main", repo: { full_name: repo } }, head: { ref: "acp/arn-10-page", sha: head, repo: { full_name: repo } } });
+        if (u.pathname === `/repos/${repo}`) return Response.json({ default_branch: "main" });
+        if (u.pathname.endsWith("/pulls/7/files")) return Response.json([{ filename: "public/index.html" }]);
+        if (u.pathname.endsWith("/check-runs")) return Response.json({ check_runs: [{ name: "validate", status: "completed", conclusion: "success" }] });
+        if (u.pathname.endsWith("/status")) return Response.json({ statuses: [{ context: "Vercel", state: "success" }] });
+        if (u.pathname === "/graphql") { draft = false; return Response.json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } }); }
+        if (u.pathname.endsWith("/pulls/7/merge")) return Response.json({ merged: true });
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch;
+      const store = new MemoryStore();
+      const rev = store.add({ title: reviewTitle("ARN-10", 1) });
+      await store.comment(rev.id, signComment(SECRET, "link", rev.id, linkLine(link({ repo, pr: `https://github.com/${repo}/pull/7` }))));
+      const d = deps(store, { claude: scripted([final("Looks right.\nVerdict: PASS")]) });
+      if (off) d.cfg = { ...d.cfg, citySelfMerge: false };
+      d.toolEnv = (issue) => ({ githubToken: "t", f: gh, dryRun: false, policy: { allowPullRequests: true, allowedRepos: [repo] }, comment: (b) => store.comment(issue.id, b), requestApproval: async () => {} });
+      await tick(d);
+      const result = store.bodies(rev.id).join("\n");
+      const merges = writes.filter((w) => w.path.endsWith("/merge"));
+      const city = repo === "Nexus2415/arnexyia-city";
+      assert.equal(merges.length, city && !off ? 1 : 0, `${repo} off=${off}`);
+      if (city && !off) {
+        assert.deepEqual(merges[0], { method: "PUT", path: `/repos/${repo}/pulls/7/merge`, body: { sha: head, merge_method: "squash" } });
+        assert.match(result, /Merged into Nexus2415\/arnexyia-city's main by the engine/);
+      }
+      if (city && off) assert.match(result, /City self-merge is off/);
+      if (!city) assert.doesNotMatch(result, /Merged into|Not merged/);
+    }
+  }
+});
+
 // ---------- the board ----------
 
 test("board: each task shows its newest loop step", () => {

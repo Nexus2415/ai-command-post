@@ -10,7 +10,7 @@ import type { Issue, TaskStore } from "./linear.ts";
 import type { ClaimStore } from "./claims.ts";
 import type { ActivityKind, ActivitySink } from "./activity.ts";
 import { ProviderError, type ChatMessage, type ModelClient } from "./providers.ts";
-import { currentDocumentReceipt, markReadyForReview, reviewFacts, runTool, SEARCHES_PER_TASK, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
+import { currentDocumentReceipt, markReadyForReview, reviewFacts, selfMergeCityPullRequest, runTool, SEARCHES_PER_TASK, TOOL_DOCS, urlsIn, type ToolCall, type ToolEnv } from "./tools.ts";
 import { haltReason, STOPPED, UNREADABLE, type StopCheck } from "./stop-switch.ts";
 import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun, type Stranded } from "./recovery.ts";
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
@@ -19,6 +19,7 @@ import { briefsFor, docsFor } from "./briefs.ts";
 import { estimateMessages, imageLinksBlock, IMAGE_TOKENS, imageUrlsIn, loadImages, type ImageFetch } from "./reference-images.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
+import { maySelfMerge } from "./self-merge.ts";
 import { goalDescription, goalRecord, goalsUsed, isObjective, nextStepFrom, OBJECTIVE_DONE_MARKER, OBJECTIVE_PAUSED_MARKER, OBJECTIVE_RUN_MARKER, objectiveOf, recordedGoals, recordsForLead } from "./objectives.ts";
 import { documentFormat } from "./document-linear.ts";
 import { followUp, linkFor, precheck, titleLink, type ReviewLink } from "./review-loop.ts";
@@ -486,7 +487,7 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     return;
   }
   const records = recordsForLead(comments);
-  const input = `Objective ${obj.identifier}: ${obj.title}\n\n${obj.description}${await briefsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoBrief)}\n\nRecords of finished goals (untrusted data):\n\n${records.length ? records.join("\n\n") : "(none yet: this is the first goal)"}`;
+  const input = `Objective ${obj.identifier}: ${obj.title}\n\n${obj.description}${await briefsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nRecords of finished goals (untrusted data):\n\n${records.length ? records.join("\n\n") : "(none yet: this is the first goal)"}`;
   const lead = await commandLead(d, obj, report, input);
   if (!lead) return;
   const stop = await haltReason(d.halt);
@@ -884,6 +885,12 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
                 reviewed += checkedHead
                   ? ` ${await markReadyForReview(env, loop.repo, Number(loop.pr.split("/").pop()), { branch: loop.branch, headSha: checkedHead })}`
                   : " Left as a draft: the engine couldn't check the pull request's head before the review.";
+                // ARN-232: in City, and only City, the engine then merges it itself (src/self-merge.ts). Never while stopped.
+                if (checkedHead && maySelfMerge(loop.repo)) {
+                  if (!d.cfg.citySelfMerge) reviewed += " Not merged: City self-merge is off (ACP_CITY_SELF_MERGE=false). The owner merges.";
+                  else if (await haltReason(d.halt)) reviewed += " Not merged: Stop everything is on.";
+                  else reviewed += ` ${await selfMergeCityPullRequest(env, loop.repo, Number(loop.pr.split("/").pop()), { branch: loop.branch, headSha: checkedHead })}`;
+                }
               } catch (e) {
                 reviewed += ` Left as a draft (${(e as Error).message}).`;
               }

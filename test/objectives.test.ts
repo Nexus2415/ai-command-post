@@ -82,8 +82,11 @@ test("an objective files its first goal, linked and carrying the objective, and 
   const store = new MemoryStore();
   const obj = store.add(OBJ);
   const seen: ChatMessage[][] = [];
-  const r = await tick(deps(store, { claude: scripted([next("City: draw the floorplan")], seen) }));
+  const d = deps(store, { claude: scripted([next("City: draw the floorplan")], seen) }, { ACP_GITHUB_REPOS: "Nexus2415/arnexyia-city" });
+  d.repoDoc = async (repo, path) => (repo === "Nexus2415/arnexyia-city" && path === "docs/office-layout-spec.md" ? "SPEC: seven rooms" : null);
+  const r = await tick(d);
   assert.equal(seen.length, 1, "one planning call, nothing else");
+  assert.match(seen[0]![1]!.content, /Documents the goal names[\s\S]*SPEC: seven rooms/, "the objective's lead reads the spec it names (#197)");
   assert.match(seen[0]![1]!.content, /\(none yet: this is the first goal\)/);
   const [goal] = store.goals();
   assert.equal(goal!.title, "[Goal] City: draw the floorplan");

@@ -1,3 +1,4 @@
+import { maySelfMerge, SELF_MERGE_REPO } from "./self-merge.ts";
 import { decide, type PolicyContext } from "./policy.ts";
 import type { DocumentCapability, DocumentReceipt } from "./document-deliverable.ts";
 
@@ -125,7 +126,7 @@ const PROTECTED: RegExp[] = [
   // The guardrails themselves: an agent PR may never rewrite the code that limits agents (tiers, harm rules, budget,
   // Stop everything, claims, provenance, review check, the approval gate and this file), the database schema, or the
   // owner-facing safety docs. Text an AI read can't talk it into loosening them; a person changes these by hand.
-  /^src\/(policy|tools|budget|config|stop-switch|claims|provenance|review-check|identity|orchestrator|memory|goals|objectives|roster|chain|briefs)\.ts$/i,
+  /^src\/(policy|tools|budget|config|stop-switch|claims|provenance|review-check|identity|orchestrator|memory|goals|objectives|roster|chain|briefs|self-merge)\.ts$/i,
   /^api\/_lib\/(workspace-rules|workspace-actions|workspace-memory|workspace-connectors|workspace-plugins|site-auth)\.js$/i,
   /^api\/workspace\.js$/i,
   /^db(\/|$)/i,
@@ -361,6 +362,47 @@ export async function markReadyForReview(env: ToolEnv, repo: string, n: number, 
   if (Array.isArray(j?.errors) && j.errors.length) throw new Error(`GitHub refused Ready for review: ${String(j.errors[0]?.message ?? "unknown error").slice(0, 200)}`);
   if (j?.data?.markPullRequestReadyForReview?.pullRequest?.isDraft !== false) throw new Error("GitHub did not confirm Ready for review");
   return "Marked Ready for review by the engine. Merging is the owner's click.";
+}
+
+/**
+ * ARN-232: the engine merges a City pull request after the Inspector's PASS (src/self-merge.ts). Every condition below
+ * is read fresh from GitHub at merge time; any miss leaves the pull request for the owner, never merges "anyway":
+ * the repository is exactly SELF_MERGE_REPO and allowed, pull requests are on, it isn't a dry run; the PR is open and
+ * Ready (not a draft), opened by a bot (an agent), into the repository's default branch, from a branch in the same
+ * repository that the signed review link names (acp/...), at exactly the head the Inspector read; every check run
+ * passed and every commit status (Vercel's build) is success; and no changed file is one agents may never write. The
+ * merge itself names that head (GitHub refuses it if anything was pushed since) and squashes.
+ */
+export async function selfMergeCityPullRequest(env: ToolEnv, repo: string, n: number, expect: { branch: string; headSha: string }): Promise<string> {
+  if (!maySelfMerge(repo)) throw new Error(`the engine may merge only in ${SELF_MERGE_REPO}; ${String(repo).slice(0, 100)} stays the owner's click`);
+  if (!env.policy.allowedRepos.includes(repo)) throw new Error(`${repo} is not an allowed repository`);
+  if (!env.policy.allowPullRequests) return "Not merged: pull requests are off (ACP_ALLOW_PULL_REQUESTS).";
+  if (env.dryRun) return "DRY RUN: would merge the pull request.";
+  if (!/^acp\/[a-z0-9._-]+$/.test(expect.branch) || !/^[0-9a-f]{40}$/.test(expect.headSha)) return "Not merged: the review link's branch or head isn't one the engine opened.";
+  const pr = await gh(env, `/repos/${repo}/pulls/${n}`);
+  const repoInfo = pr.state === "open" && pr.draft === false ? await gh(env, `/repos/${repo}`) : {};
+  const why =
+    pr.state !== "open" || pr.merged ? "the pull request is closed"
+    : pr.draft !== false ? "it is still a draft"
+    : pr.user?.type !== "Bot" ? "a person opened it, so a person merges it"
+    : String(pr.base?.repo?.full_name ?? "") !== repo || String(pr.base?.ref ?? "") !== String(repoInfo?.default_branch ?? "\0") ? "it doesn't target the default branch of this repository"
+    : String(pr.head?.repo?.full_name ?? "") !== repo ? "its branch is in another repository"
+    : String(pr.head?.ref ?? "") !== expect.branch ? `its branch is not ${expect.branch}, the one reviewed`
+    : String(pr.head?.sha ?? "") !== expect.headSha ? `commits were pushed after the review read ${expect.headSha.slice(0, 7)}`
+    : null;
+  if (why) return `Not merged: ${why}. The owner decides.`;
+  const facts = await reviewFacts(env, repo, n);
+  if (facts.headSha !== expect.headSha) return "Not merged: the pull request changed while it was being checked. The owner decides.";
+  if (facts.checks !== "passed") return `Not merged: checks are ${facts.checks}${facts.failing.length ? ` (${facts.failing.join(", ")})` : ""}. The owner decides.`;
+  const statuses = await commitStatuses(env, repo, expect.headSha);
+  if (statuses.note) return `Not merged. ${statuses.note}. The owner decides.`;
+  if (statuses.list.some((s) => s.state !== "success")) return "Not merged: a commit status (such as Vercel's build) isn't success. The owner decides.";
+  for (const f of facts.files) {
+    try { prPath(f); } catch { return `Not merged: it changes ${f.slice(0, 120)}, a file agents may never write. The owner decides.`; }
+  }
+  const out = await gh(env, `/repos/${repo}/pulls/${n}/merge`, { method: "PUT", body: JSON.stringify({ sha: expect.headSha, merge_method: "squash" }) });
+  if (out?.merged !== true) throw new Error(`GitHub did not confirm the merge: ${String(out?.message ?? "no reason given").slice(0, 200)}`);
+  return `Merged into ${repo}'s main by the engine at ${expect.headSha.slice(0, 7)} under the owner's City rule (checks passed, Inspector PASS). Vercel deploys it; the owner can roll back in one click.`;
 }
 
 export const CHECK_WAIT_MS = 240_000;

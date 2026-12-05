@@ -26,6 +26,8 @@ export interface Config {
   /** Goal caps (src/goals.ts): most steps one [Goal] issue may ever create, and most engine runs it may use. */
   goalMaxTasks: number;
   goalMaxRuns: number;
+  /** ARN-232: the engine merges City pull requests after Inspector PASS. Can only be switched off (ACP_CITY_SELF_MERGE=false). */
+  citySelfMerge: boolean;
   objectiveMaxGoals: number;
   /** Allow agents to open pull requests (never merge). */
   allowPullRequests: boolean;
@@ -114,6 +116,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     goalMaxRuns: capped(num(env["ACP_GOAL_MAX_RUNS"], GOAL_DEFAULTS.runs), GOAL_CEILINGS.runs),
     objectiveMaxGoals: capped(num(env["ACP_OBJECTIVE_MAX_GOALS"], OBJECTIVE_DEFAULT_GOALS), OBJECTIVE_CEILING_GOALS),
     allowPullRequests: bool(env["ACP_ALLOW_PULL_REQUESTS"], false),
+    citySelfMerge: bool(env["ACP_CITY_SELF_MERGE"], true),
     ledgerPath: env["ACP_LEDGER_PATH"] ?? ".acp/ledger.json",
     ledgerResetMonth: opt("ACP_LEDGER_RESET"),
     provenanceSecret: provenanceSecret(env["ACP_PROVENANCE_SECRET"] || env["ACP_PROVENCE_SECRET"]),
