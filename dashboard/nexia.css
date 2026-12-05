@@ -134,6 +134,8 @@ a.ax-stat:hover{border-color:var(--line-hi)}
 .ax-ask p{margin:4px 0 14px;color:var(--muted)}
 .ax-askrow{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 16px;border-radius:999px;border:1px solid var(--line-hi);background:rgba(5,22,32,.8)}
 .ax-askrow input{flex:1;min-width:0;border:0;background:transparent;color:var(--fg);font:16px var(--body);padding:10px 0;outline:none}
+.ax-askmore{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.ax-askmore .ax-btn{flex:1 1 140px;font-size:15px}
 .ax-askrow input::placeholder{color:#7f9aa8}
 .ax-askrow:focus-within{box-shadow:0 0 0 2px rgba(46,224,238,.35)}
 .ax-send{width:46px;height:46px;border-radius:50%;border:0;cursor:pointer;display:grid;place-items:center;flex:none;

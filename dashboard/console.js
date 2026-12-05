@@ -422,11 +422,28 @@
     finally { busy = false; $("cSend").disabled = false; }
   }
 
+  // Home's shortcuts open this page as /index.html?intent=objective (or goal) with any typed words in ?text=.
+  // They only choose the button and fill the box; nothing is sent until you press Send here.
+  const START_INTENTS = ["command", "goal", "objective", "question"];
+  function startParams() {
+    try { return new URLSearchParams((window.location && window.location.search) || ""); } catch { return null; }
+  }
+  function startIntent() {
+    const p = startParams(), k = p && p.get("intent");
+    return START_INTENTS.includes(k) ? k : "command";
+  }
+  function startText() {
+    const p = startParams();
+    return String((p && p.get("text")) || "").slice(0, 4000);
+  }
+
   function start() {
     $("eveConsole").hidden = false;
     document.querySelectorAll("[data-legacy]").forEach(n => { n.hidden = true; });
     document.querySelectorAll("#cIntent button").forEach(b => { b.onclick = () => setIntent(b.dataset.intent); });
-    setIntent("command");
+    setIntent(startIntent());
+    const pre = startText();
+    if (pre) $("cText").value = pre;
     $("cSend").onclick = send;
     if ($("cImages")) $("cImages").onchange = showPictures;
     $("cText").addEventListener("keydown", ev => {
