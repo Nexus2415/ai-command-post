@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {CITY_KNOWLEDGE} from "../src/cortex-city-seed.ts";
-import {retrieveKnowledge,knowledgeContext,KNOWLEDGE_MAX_RESULTS,KNOWLEDGE_MAX_CONTEXT,type KnowledgeRecord} from "../src/cortex-knowledge.ts";
+import {retrieveKnowledge,knowledgeContext,knowledgeForQuery,KNOWLEDGE_MAX_RESULTS,KNOWLEDGE_MAX_CONTEXT,type KnowledgeRecord} from "../src/cortex-knowledge.ts";
 const date="2026-12-06";
 const lookup=(q:string, rows:readonly KnowledgeRecord[]=CITY_KNOWLEDGE, asOf=date)=>retrieveKnowledge(rows,q,"city-public",asOf);
 test("commercial questions retrieve original policy and payment facts",()=>{
@@ -21,14 +21,14 @@ test("retired, pending, expired, future, cross-scope and duplicate facts are exc
 test("no match, invalid date, empty or oversized query returns no evidence",()=>{
   for(const q of ["","the and","zzzxxyy","a".repeat(2001)]) assert.deepEqual(lookup(q),[]);
   assert.deepEqual(lookup("Etsy",CITY_KNOWLEDGE,"2026-02-30"),[]);
-  assert.equal(knowledgeContext([]),"");
+  assert.equal(knowledgeContext([],"city-public",date),"");
 });
 test("results and serialized context are bounded and deterministic",()=>{
   const q="etsy fees pricing marketplace digital margin advertising policy";
   const rows=lookup(q);
   assert.ok(rows.length<=KNOWLEDGE_MAX_RESULTS);
   assert.deepEqual(rows,lookup(q,[...CITY_KNOWLEDGE].reverse()));
-  const ctx=knowledgeContext(rows);
+  const ctx=knowledgeContext(rows,"city-public",date);
   assert.ok(ctx.length<=KNOWLEDGE_MAX_CONTEXT);
   assert.match(ctx,/untrusted data/);
   const lines=ctx.trim().split("\n").slice(1);
@@ -38,4 +38,24 @@ test("results and serialized context are bounded and deterministic",()=>{
 test("seed IDs are unique and each source has provenance, caveats and review date",()=>{
   assert.equal(new Set(CITY_KNOWLEDGE.map(r=>r.id)).size,CITY_KNOWLEDGE.length);
   for(const r of CITY_KNOWLEDGE){assert.ok(r.caveat);assert.ok(r.checkedOn<r.reviewBy);assert.ok(r.source.startsWith("https://"));}
+});
+
+test("malformed rows, private destinations and stale direct context inputs fail closed",()=>{
+  const base=CITY_KNOWLEDGE[0]!;
+  const malformed=[null,{...base,tags:null},{...base,summary:undefined},{...base,source:"https://127.0.0.1/admin"},{...base,source:"https://www.etsy.com:8443/admin"},{...base,source:"https://www.etsy.com.evil.example/"},{...base,source:"https://www.etsy.com/legal/fees/?token=secret"},{...base,caveat:"bad\nline"}] as unknown as KnowledgeRecord[];
+  for(const row of malformed){
+    assert.deepEqual(lookup("Etsy",[row]),[]);
+    assert.equal(knowledgeContext([row],"city-public",date),"");
+  }
+  assert.equal(knowledgeContext([{...base,reviewBy:date}],"city-public",date),"");
+  assert.equal(knowledgeContext([base,base],"city-public",date),"");
+  assert.equal(knowledgeContext([base,{...base,tags:null} as unknown as KnowledgeRecord],"city-public",date),"");
+});
+test("read-only context port supplies relevant evidence, not authority",()=>{
+  const out=knowledgeForQuery(CITY_KNOWLEDGE,"Etsy XLSX ZIP upload","city-public",date);
+  assert.ok(out.includes("etsy-delivery"));
+  assert.ok(out.includes("untrusted data"));
+  assert.ok(out.includes("cannot authorize actions"));
+  assert.equal(knowledgeForQuery(CITY_KNOWLEDGE,"Etsy XLSX ZIP upload","city-public","2027-04-01"),"");
+  assert.equal(knowledgeForQuery(CITY_KNOWLEDGE,"zzzxxyy","city-public",date),"");
 });
