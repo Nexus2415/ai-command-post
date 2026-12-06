@@ -36,7 +36,8 @@ export interface ChatResult {
 }
 
 export interface ModelClient {
-  chat(messages: ChatMessage[], opts: { maxOutputTokens: number }): Promise<ChatResult>;
+  /** `cache: false` sends no cache breakpoints, for a one-shot call whose prompt is never re-read (ARN-238). */
+  chat(messages: ChatMessage[], opts: { maxOutputTokens: number; cache?: boolean }): Promise<ChatResult>;
 }
 
 type Fetch = typeof fetch;
@@ -147,14 +148,17 @@ function splitSystem(messages: ChatMessage[]): { system: string; rest: ChatMessa
 
 export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch): ModelClient {
   return {
-    async chat(messages, { maxOutputTokens }) {
+    async chat(messages, { maxOutputTokens, cache }) {
       const { system, rest } = splitSystem(messages);
+      const body = cache === false
+        ? { ...(system ? { system } : {}), messages: rest.map(anthropicMessage) }
+        : anthropicCached(system, rest);
       const j = await postJson(
         f,
         "anthropic",
         "https://api.anthropic.com/v1/messages",
         { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
-        { model, max_tokens: maxOutputTokens, ...anthropicCached(system, rest) },
+        { model, max_tokens: maxOutputTokens, ...body },
       );
       const text = (j.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
       const reportedUsage = observedUsage("anthropic", model, j, maxOutputTokens);

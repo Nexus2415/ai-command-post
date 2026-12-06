@@ -418,3 +418,13 @@ test("ARN-45: listOpenAndRecent refuses a queue with an unreadable parent link; 
     await assert.rejects(read([issue("ok", { parent: null }), issue("x", extra)]), /issue x without a readable parent link; refusing to act on an inconsistent queue/, name);
   }
 });
+
+test("ARN-238: a one-shot call (cache: false) sends no cache breakpoints, so it isn't charged a cache write", async () => {
+  const seen: Captured[] = [];
+  const c = anthropicClient("k", "m", fakeFetch({ id: "synthetic-message", model: "m", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 7, output_tokens: 3 } }, 200, seen));
+  await c.chat([{ role: "system", content: "S" }, { role: "user", content: "U" }], { maxOutputTokens: 10, cache: false });
+  const body = JSON.parse(String(seen[0]!.init.body));
+  assert.equal(body.system, "S");
+  assert.deepEqual(body.messages, [{ role: "user", content: "U" }]);
+  assert.doesNotMatch(String(seen[0]!.init.body), /cache_control/);
+});

@@ -37,7 +37,10 @@ const CLAIM_MARKER = "Claimed by";
 /** Durable executor claim, one per command/task: `ACP executor: acp:<agent>` (or `manual`, `eve`, ... for others). */
 export const EXECUTOR_MARKER = "ACP executor:";
 const MAX_SUBTASKS = 6;
-const PLAN_TOKENS = 2_000;
+// ARN-238: a lead's plan, objective and goal-review replies carry several step descriptions as JSON. At 2,000 tokens a
+// three-step City plan was cut off mid-JSON three runs running (ARN-236), each re-paid and each burning a goal run.
+// The reservation is the worst case; with real-cost settlement a call is charged what it actually used.
+const PLAN_TOKENS = 8_000;
 const STEP_TOKENS = 2_500;
 // A coder's reply can carry file edits; at 2,500 tokens those replies were cut off mid-JSON and the step was lost.
 const CODE_STEP_TOKENS = 8_000;
@@ -296,6 +299,12 @@ const RULES = `Rules you must follow:
 - Never invent results. If a tool fails or you lack access, say so.
 - Cite sources (URLs, file paths, issue IDs) for every factual claim.`;
 
+/**
+ * ARN-238: a lead's plan, objective, goal review and summary are single calls: nothing reads their prompt again within
+ * the cache's 5 minutes, so writing it to the cache only adds 25% to its input price. Worker loops keep the cache.
+ */
+const ONE_SHOT = { cache: false } as const;
+
 async function callModel(
   d: Deps,
   agent: AgentKey,
@@ -305,6 +314,7 @@ async function callModel(
   meta?: { truncated?: boolean },
   onAdmitted?: () => Promise<void>,
   member?: RosterAgent,
+  opts: { cache?: boolean } = {},
 ): Promise<string | { blocked: string }> {
   // Stop everything is checked in code before every paid call, never left to the model.
   const stop = await haltReason(d.halt);
@@ -320,7 +330,7 @@ async function callModel(
   const reserved = d.budget.record({ agent, issue: issue.identifier, inputTokens: est, outputTokens: maxOut, ...(member ? { member: member.id } : {}) });
   // Every check passed and the call is about to go out: only now is the worker really working (ARN-163).
   if (onAdmitted) await onAdmitted();
-  const r = await client.chat(messages, { maxOutputTokens: maxOut });
+  const r = await client.chat(messages, { maxOutputTokens: maxOut, ...(opts.cache === false ? { cache: false } : {}) });
   // ARN-172: settle against the provider's own usage report. A failed or lost call keeps its worst-case reservation.
   const settled = r.reportedUsage && reserved.id ? d.budget.settle(reserved.id, r.reportedUsage) : null;
   // ARN-205: one line per call so caching's saving is measurable from the run log (estimate vs the provider's report).
@@ -414,7 +424,8 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
     return;
   }
   if (goal && !(await startGoalRun(d, cmd, lead, messages, `${AGENTS[lead].name} plans the first steps`, [], report))) return;
-  const out = await callModel(d, lead, cmd, messages, PLAN_TOKENS);
+  const meta: { truncated?: boolean } = {};
+  const out = await callModel(d, lead, cmd, messages, PLAN_TOKENS, meta, undefined, undefined, ONE_SHOT);
   if (typeof out !== "string") {
     report.waiting.push(`${cmd.identifier}: lead ${AGENTS[lead].name} cannot plan (${out.blocked})`);
     return;
@@ -422,8 +433,9 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
   const parsed = extractJson(out);
   const valid = validTasks(d, lead, parsed, limit);
   if (!valid.length) {
-    await d.store.comment(cmd.id, `**${AGENTS[lead].name} could not produce a usable plan.** Raw reply:\n\n${out.slice(0, 3000)}`);
-    report.errors.push(`${cmd.identifier}: unusable plan`);
+    const cut = meta.truncated ? ` The reply was cut off at the ${PLAN_TOKENS}-token limit.` : "";
+    await d.store.comment(cmd.id, `**${AGENTS[lead].name} could not produce a usable plan.**${cut} Raw reply:\n\n${out.slice(0, 3000)}`);
+    report.errors.push(`${cmd.identifier}: unusable plan${meta.truncated ? " (reply cut off at the output limit)" : ""}`);
     return;
   }
   // Stop everything pressed while the lead was thinking: nothing is created.
@@ -502,7 +514,7 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     return;
   }
   await d.store.comment(obj.id, `${OBJECTIVE_RUN_MARKER} ${used + 1}/${d.cfg.objectiveMaxGoals}: ${AGENTS[lead].name} reads the records and plans the next goal.`);
-  const out = await callModel(d, lead, obj, messages, PLAN_TOKENS);
+  const out = await callModel(d, lead, obj, messages, PLAN_TOKENS, undefined, undefined, undefined, ONE_SHOT);
   if (typeof out !== "string") {
     report.waiting.push(`${obj.identifier}: lead cannot plan the next goal (${out.blocked})`);
     return;
@@ -590,7 +602,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
     await withImages(d, goal.description, `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}`),
   ];
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
-  const out = await callModel(d, lead, goal, messages, PLAN_TOKENS);
+  const out = await callModel(d, lead, goal, messages, PLAN_TOKENS, undefined, undefined, undefined, ONE_SHOT);
   if (typeof out !== "string") {
     report.waiting.push(`${goal.identifier}: lead cannot review the goal (${out.blocked})`);
     return;
@@ -1075,6 +1087,10 @@ async function reconcile(d: Deps, cmd: Issue, lead: AgentKey, children: Issue[],
       { role: "user", content: `Command ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}\n\nResults:\n\n${results.join("\n\n")}` },
     ],
     PLAN_TOKENS,
+    undefined,
+    undefined,
+    undefined,
+    ONE_SHOT,
   );
   if (typeof out !== "string") {
     report.waiting.push(`${cmd.identifier}: lead cannot reconcile (${out.blocked})`);
