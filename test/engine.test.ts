@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentFor, titleFor } from "../src/agents.ts";
-import { Budget, DEFAULT_RATES } from "../src/budget.ts";
+import { Budget, DEFAULT_RATES, LedgerCheckpoint, ledgerFromContent, type LedgerState } from "../src/budget.ts";
 import { loadConfig, type AgentKey } from "../src/config.ts";
 import { extractJson } from "../src/json.ts";
 import type { Issue, StateType, TaskStore } from "../src/linear.ts";
@@ -877,4 +877,85 @@ test("invokeCall reads a tool call the model wrote as XML, with one input or one
   assert.deepEqual(invokeCall('ok\n<invoke name="firecrawl.search">\n<parameter name="query">ko-fi fees</parameter>\n<parameter name="limit">3</parameter>\n</invoke>'), { tool: "firecrawl.search", input: { query: "ko-fi fees", limit: 3 } });
   assert.equal(invokeCall('{"tool":"x","input":{}}'), null, "plain JSON is left to extractJson");
   assert.equal(invokeCall('<invoke name="x"> never closed'), null);
+});
+
+test("paid execution confirms reservation before provider, persists actual settlement, survives lost runner cache", async () => {
+  const store = new MemoryStore();
+  store.add({title:"[Claude] synthetic report"});
+  let remote: unknown = null;
+  let writes = 0, calls = 0;
+  const checkpoint = new LedgerCheckpoint({read: async()=>structuredClone(remote),
+    write: async content=>{writes++;remote=ledgerFromContent(content);}},remote);
+  const d=deps(store,{claude:{async chat(){
+    calls++;
+    const ledger=remote as LedgerState;
+    assert.equal(ledger.entries.length,1);
+    assert.ok(ledger.entries[0]!.id && ledger.entries[0]!.usd>0);
+    assert.equal(ledger.entries[0]!.reportedUsd,undefined);
+    // Recreate the budget with no local cache before the response arrives.
+    const fresh=new Budget({capUsd:1,path:null,remote:structuredClone(remote)});
+    assert.equal(fresh.spentUsd(),ledger.entries[0]!.usd);
+    return {text:JSON.stringify({status:"done",final:"Synthetic evidence."}),inputTokens:100,outputTokens:50,
+      reportedUsage:{requestedModel:"claude-sonnet-5-5",reportedModel:"claude-sonnet-5-5",totalInputTokens:100,outputTokens:50,cacheReadTokens:0,cacheWriteTokens:0}};
+  }}},{ACP_MONTHLY_BUDGET_USD:"1"});
+  d.ledgerCheckpoint=checkpoint;
+  await tick(d);
+  assert.equal(calls,1);
+  assert.equal(writes,2);
+  assert.equal(checkpoint.failure,null);
+  assert.equal((remote as unknown as LedgerState).entries.length,1);
+  assert.equal((remote as unknown as LedgerState).entries[0]!.reportedUsd,0.0007);
+  assert.equal(store.issues[0]!.stateType,"completed");
+});
+
+test("paid execution holds on read, write, divergence or unconfirmed reservation; no provider call",async()=>{
+  for(const failure of ["read","write","divergence","stale-readback"]){
+    const store=new MemoryStore();store.add({title:"[Claude] synthetic"});
+    let remote:unknown=null, reads=0,calls=0,writes=0;
+    const checkpoint=new LedgerCheckpoint({read:async()=>{
+      reads++;
+      if(failure==="read")throw Error("read failed");
+      if(failure==="divergence")return {month:"2099-01",entries:[]};
+      return structuredClone(remote);
+    },write:async c=>{
+      writes++;
+      if(failure==="write")throw Error("write failed");
+      if(failure!=="stale-readback")remote=ledgerFromContent(c);
+    }},null);
+    const d=deps(store,{claude:{async chat(){calls++;throw Error("must not dispatch");}}},{ACP_MONTHLY_BUDGET_USD:"1"});
+    d.ledgerCheckpoint=checkpoint;
+    await tick(d);
+    assert.equal(calls,0,failure);
+    assert.ok(checkpoint.failure,failure);
+    const before=writes;
+    await assert.rejects(checkpoint.save(d.budget.snapshot()));
+    assert.equal(writes,before,"failure is latched: "+failure);
+    assert.ok(reads>0);
+  }
+});
+
+test("a lost paid response leaves the full durable reservation",async()=>{
+  const store=new MemoryStore();store.add({title:"[Claude] synthetic"});
+  let remote:unknown=null,calls=0;
+  const checkpoint=new LedgerCheckpoint({read:async()=>structuredClone(remote),write:async c=>{remote=ledgerFromContent(c);}},null);
+  const d=deps(store,{claude:{async chat(){calls++;throw new ProviderError("claude",401,"synthetic lost response");}}},{ACP_MONTHLY_BUDGET_USD:"1"});
+  d.ledgerCheckpoint=checkpoint;
+  await tick(d);
+  assert.equal(calls,1);
+  const fresh=new Budget({capUsd:1,path:null,remote:structuredClone(remote)});
+  assert.ok(fresh.spentUsd()>0);
+  assert.equal(fresh.summary().unreportedCalls,1);
+});
+
+test("stop after durable reservation but before provider dispatch preserves the hold",async()=>{
+  const {STOPPED}=await import("../src/stop-switch.ts");
+  const store=new MemoryStore();store.add({title:"[Claude] synthetic"});
+  let remote:unknown=null,calls=0;
+  const checkpoint=new LedgerCheckpoint({read:async()=>structuredClone(remote),write:async c=>{remote=ledgerFromContent(c);}},null);
+  const d=deps(store,{claude:{async chat(){calls++;throw Error("must not dispatch");}}},{ACP_MONTHLY_BUDGET_USD:"1"});
+  d.ledgerCheckpoint=checkpoint;d.halt=async()=>remote?STOPPED:null;
+  await tick(d);
+  assert.equal(calls,0);
+  assert.equal((remote as unknown as LedgerState).entries.length,1);
+  assert.equal((remote as unknown as LedgerState).entries[0]!.reportedUsd,undefined);
 });

@@ -6,7 +6,7 @@
 
 import { linearImageFetcher } from "./reference-images.ts";
 import { AGENTS } from "./agents.ts";
-import { Budget } from "./budget.ts";
+import { Budget, LedgerCheckpoint } from "./budget.ts";
 import { loadConfig } from "./config.ts";
 import { DryRunStore, LinearStore, type TaskStore } from "./linear.ts";
 import { tick, workerModelFor, type Deps } from "./orchestrator.ts";
@@ -55,7 +55,7 @@ async function main() {
       remote = "unreadable";
     }
   }
-  const budget = new Budget({ capUsd: cfg.monthlyBudgetUsd, path: cfg.ledgerPath, resetMonth: cfg.ledgerResetMonth, remote, settleActual: cfg.settleActualUsage });
+  const budget = new Budget({ capUsd: cfg.monthlyBudgetUsd, path: cfg.ledgerPath, resetMonth: cfg.ledgerResetMonth, remote: structuredClone(remote), settleActual: cfg.settleActualUsage });
 
   // Each AI acts on GitHub as its own app when one is set up, otherwise through the shared token.
   const tokens = createTokenSource({ apps: cfg.githubApps, sharedToken: cfg.keys.github });
@@ -64,6 +64,7 @@ async function main() {
     store,
     clients,
     budget,
+    ledgerCheckpoint: new LedgerCheckpoint({ read: () => real.readLedger(), write: (content) => real.saveLedger(content) }, remote),
     ...(halt ? { halt } : {}),
     // In a dry run nothing is really claimed, so the shared claim store isn't touched either.
     ...(cfg.dryRun ? {} : claimsAndActivity()),

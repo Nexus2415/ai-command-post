@@ -2,7 +2,7 @@ import { signComment, verifierFor, type SignedKind, type Verifier } from "./prov
 import { createHash } from "node:crypto";
 import { statusContent } from "../api/_lib/engine-status.js";
 import { AGENTS, AGENT_LIST, agentFor, titleFor } from "./agents.ts";
-import { Budget, estimateTokens, ledgerContent } from "./budget.ts";
+import { Budget, estimateTokens, ledgerContent, type LedgerCheckpoint } from "./budget.ts";
 import { isAgentKey, isSuspended, type AgentKey, type Config } from "./config.ts";
 import { extractJson, invokeCall } from "./json.ts";
 import { MAX_SCORED_TASKS, scorecard, type Outcome, type Scorecard } from "./scorecard.ts";
@@ -81,6 +81,8 @@ export interface Deps {
   store: TaskStore;
   clients: Partial<Record<AgentKey, ModelClient>>;
   budget: Budget;
+  /** Required by the production CLI, using the existing durable Linear ledger. Synthetic stores can omit it. */
+  ledgerCheckpoint?: LedgerCheckpoint;
   toolEnv: (issue: Issue) => ToolEnv;
   log?: (line: string) => void;
   /** The site's Stop everything switch (src/stop-switch.ts), read before every run, model call and tool call. */
@@ -346,6 +348,13 @@ async function callModel(
   if (stop) return { blocked: stop };
   const client = d.clients[agent];
   if (!client) return { blocked: `${AGENTS[agent].name} has no API key configured` };
+  const paid = !d.budget.rates[agent].freeTier;
+  const checkpoint = d.ledgerCheckpoint;
+  // The real CLI always wires this boundary. A dry run cannot persist an actual paid reservation.
+  if (paid && checkpoint) {
+    if (d.cfg.dryRun) return { blocked: "Paid execution held: dry run cannot durably reserve spend" };
+    if (checkpoint.failure) return { blocked: checkpoint.failure };
+  }
   const est = estimateMessages(messages);
   // A squadron agent's call must also fit under its own monthly cap (src/roster.ts).
   const ok = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, maxOut) : d.budget.check(agent, est, maxOut);
@@ -353,11 +362,26 @@ async function callModel(
   // Reserve the worst-case charge before the request. A paid call can be billed even when the response is lost
   // (timeout, dropped connection, malformed body), so recording only after success would let retries exceed the cap.
   const reserved = d.budget.record({ agent, issue: issue.identifier, inputTokens: est, outputTokens: maxOut, ...(member ? { member: member.id } : {}) });
+  // A runner can disappear before the Actions cache is uploaded. Confirm the durable reservation first.
+  if (paid && checkpoint) {
+    try { await checkpoint.save(d.budget.snapshot()); }
+    catch { return { blocked: checkpoint.failure ?? "Paid execution held: reservation not confirmed" }; }
+    const stopped = await haltReason(d.halt);
+    if (stopped) return { blocked: stopped }; // keep the reservation, even if nothing was dispatched
+  }
   // Every check passed and the call is about to go out: only now is the worker really working (ARN-163).
   if (onAdmitted) await onAdmitted();
+  if (paid && checkpoint) {
+    const stopped = await haltReason(d.halt);
+    if (stopped) return { blocked: stopped };
+  }
   const r = await client.chat(messages, { maxOutputTokens: maxOut, ...(opts.cache === false ? { cache: false } : {}) });
   // ARN-172: settle against the provider's own usage report. A failed or lost call keeps its worst-case reservation.
   const settled = r.reportedUsage && reserved.id ? d.budget.settle(reserved.id, r.reportedUsage) : null;
+  if (paid && checkpoint && settled) {
+    try { await checkpoint.save(d.budget.snapshot()); }
+    catch { return { blocked: checkpoint.failure ?? "Paid execution held: settlement not confirmed" }; }
+  }
   // ARN-205: one line per call so caching's saving is measurable from the run log (estimate vs the provider's report).
   const u = r.reportedUsage;
   if (u) console.log(`[usage] ${issue.identifier}${member ? ` ${member.id}` : ""}: in ${u.totalInputTokens} (cache read ${u.cacheReadTokens ?? 0}, write ${u.cacheWriteTokens ?? 0}), out ${u.outputTokens}; estimated $${reserved.usd.toFixed(4)}, real $${settled?.reportedUsd?.toFixed(4) ?? "?"}`);
@@ -1430,7 +1454,8 @@ export async function tick(deps: Deps): Promise<TickReport> {
 async function saveLedger(d: Deps): Promise<void> {
   if (!d.store.saveLedger || d.budget.ledgerProblem) return;
   try {
-    await d.store.saveLedger(ledgerContent(d.budget.snapshot()));
+    if (d.ledgerCheckpoint && !d.cfg.dryRun) await d.ledgerCheckpoint.save(d.budget.snapshot());
+    else await d.store.saveLedger(ledgerContent(d.budget.snapshot()));
   } catch (e) {
     d.log?.(`spend ledger not saved to Linear: ${(e as Error).message}`);
   }
@@ -1473,7 +1498,7 @@ async function publishStatus(d: Deps, report: TickReport, score?: Scorecard): Pr
     dryRun: d.cfg.dryRun,
     lead: d.cfg.defaultLead,
     agentsOnline: Object.keys(d.clients),
-    budget: { month: b.month, spentUsd: b.spentUsd, capUsd: b.capUsd, calls: b.calls, ledgerProblem: b.ledgerProblem, reportedUsd: b.reportedUsd, unreportedCalls: b.unreportedCalls, settleActual: b.settleActual },
+    budget: { month: b.month, spentUsd: b.spentUsd, capUsd: b.capUsd, calls: b.calls, ledgerProblem: d.ledgerCheckpoint?.failure ?? b.ledgerProblem, reportedUsd: b.reportedUsd, unreportedCalls: b.unreportedCalls, settleActual: b.settleActual },
     counts: {
       planned: report.planned.length,
       worked: report.worked.length,
