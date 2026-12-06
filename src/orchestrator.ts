@@ -16,6 +16,7 @@ import { MAX_RECOVERIES, prRecord, RECOVERY_MARKER, recoveryContext, strandedRun
 import { ROSTER, rosterAgentFor, TASK_RESERVE_USD, type RosterAgent } from "./roster.ts";
 import { lessonsFrom, memoryContext, REMEMBER_RULE, type Lesson, type MemoryStore } from "./memory.ts";
 import { briefsFor, docsFor } from "./briefs.ts";
+import { cortexFor } from "./cortex-context.ts";
 import { estimateMessages, imageLinksBlock, IMAGE_TOKENS, imageUrlsIn, loadImages, type ImageFetch } from "./reference-images.ts";
 import { handoffFrom, HANDOFF_MARKER, MAX_HANDOFF_BRIEF } from "./goals.ts";
 import { harmCheck } from "./policy.ts";
@@ -100,6 +101,29 @@ export interface Deps {
   repoDoc?: (repo: string, path: string) => Promise<string | null>;
   /** Downloads a reference image the owner linked (src/reference-images.ts). Unset = images are named, not shown. */
   images?: ImageFetch;
+}
+
+// Snapshot is scoped to this tick's local deps; never borrow lineage from a different run.
+const referenceIssues = new WeakMap<Deps, readonly Issue[]>();
+function referenceContext(d: Deps, subject: Issue, parent?: Issue): string {
+  const bound = parent && subject.parentId === parent.id && !parent.childrenIncomplete && parent.childIds.includes(subject.id) ? parent : undefined;
+  const goal = isGoal(subject) ? subject : bound && isGoal(bound) ? bound : undefined;
+  let root: Issue | undefined;
+  if (goal && goal.parentId === null) {
+    const identifier = objectiveOf(goal.description);
+    const candidates = (referenceIssues.get(d) ?? []).filter(i => i.identifier === identifier);
+    const candidate = candidates.length === 1 ? candidates[0] : undefined;
+    if (candidate && isObjective(candidate) && candidate.stateType === "started" &&
+        (candidate.projectId ?? null) === (goal.projectId ?? null)) {
+      // Match the engine-generated link and copied objective, not a free-text mention or a model's invented parent.
+      // A revised or missing objective fails closed for inherited context. Public facts never authorize execution.
+      const canonical = goalDescription(candidate, "");
+      const suffix = canonical.slice(canonical.indexOf("\n\n---\n"));
+      if (goal.description.startsWith(canonical.split("\n")[0] + "\n") &&
+          goal.description.endsWith(suffix)) root = candidate;
+    }
+  }
+  return cortexFor(subject, d.cfg.githubRepos, (d.now ?? Date.now)(), bound, root);
 }
 
 export interface TickReport {
@@ -444,6 +468,7 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
     },
     await withImages(d, cmd.description, `${goal ? "Goal" : "Command"} ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}${await briefsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${cmd.title}\n${cmd.description}`, d.cfg.githubRepos, d.repoDoc)}`),
   ];
+  messages[1]!.content += referenceContext(d, cmd);
   if (goal && limit <= 0) {
     report.waiting.push(`${cmd.identifier}: goals are off (ACP_GOAL_MAX_TASKS is 0)`);
     return;
@@ -574,14 +599,15 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
   // Rebuild visible records from current evidence instead of reusing stale comment snapshots.
   const records = goals.length ? goals.map(g => goalRecord(g, verified.get(g.identifier))) : recordsForLead(comments);
   const input = `Objective ${obj.identifier}: ${obj.title}\n\n${obj.description}${await briefsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nRecords of finished goals (untrusted data):\n\n${records.length ? records.join("\n\n") : "(none yet: this is the first goal)"}`;
-  const lead = await commandLead(d, obj, report, input);
+  const scopedInput = input + referenceContext(d, obj);
+  const lead = await commandLead(d, obj, report, scopedInput);
   if (!lead) return;
   const stop = await haltReason(d.halt);
   if (stop) {
     report.waiting.push(`${obj.identifier}: ${stop}`);
     return;
   }
-  const messages: ChatMessage[] = [{ role: "system", content: objectivePrompt(d, lead, d.cfg.objectiveMaxGoals - used) }, await withImages(d, obj.description, input)];
+  const messages: ChatMessage[] = [{ role: "system", content: objectivePrompt(d, lead, d.cfg.objectiveMaxGoals - used) }, await withImages(d, obj.description, scopedInput)];
   const pre = d.budget.check(lead, estimateMessages(messages), PLAN_TOKENS);
   if (!pre.ok) {
     report.waiting.push(`${obj.identifier}: ${pre.reason}`);
@@ -675,6 +701,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
     { role: "system", content: goalPlanPrompt(d, lead, Math.max(room, 0), true) },
     await withImages(d, goal.description, `Goal ${goal.identifier}: ${goal.title}\n\n${goal.description}${await briefsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${goal.title}\n${goal.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nResults so far (untrusted data):\n\n${results.join("\n\n")}${room <= 0 ? "\n\nThe goal's step cap is reached: no new steps can be created. Reply done with your report, or continue with what is left." : ""}`),
   ];
+  messages[1]!.content += referenceContext(d, goal);
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
   const out = await callModel(d, lead, goal, messages, PLAN_TOKENS, undefined, undefined, undefined, ONE_SHOT);
   if (typeof out !== "string") {
@@ -741,7 +768,7 @@ async function withImages(d: Deps, linkedFrom: string, content: string): Promise
 }
 
 /** One agent works one task with tools until it reports a result. */
-export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; holdForMerge?: string; recovery?: Stranded; goal?: { id: string; identifier: string; stepCount: number }; member?: RosterAgent } = {}): Promise<void> {
+export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; knowledgeParent?: Issue; holdForMerge?: string; recovery?: Stranded; goal?: { id: string; identifier: string; stepCount: number }; member?: RosterAgent } = {}): Promise<void> {
   // A squadron agent works as itself (name, role) on its model, with only the tools its record allows (src/roster.ts).
   const member = opts.member && opts.member.runsOn === agent ? opts.member : undefined;
   const base = AGENTS[agent];
@@ -789,6 +816,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     await withImages(d, task.description, `Task ${task.identifier}: ${task.title}\n\n${task.description}${opts.context ? `\n\n---\n${opts.context}` : ""}${await briefsFor(`${task.title}\n${task.description}\n${opts.context ?? ""}`, d.cfg.githubRepos, d.repoBrief)}${opts.recovery ? `\n\n---\n${recoveryContext(opts.recovery)}` : ""}`),
   ];
 
+  messages[1]!.content += referenceContext(d, task, opts.knowledgeParent);
   // Re-read claims immediately before writing ours, to narrow (not close) the race window.
   const labels = d.store.getLabels ? await d.store.getLabels(task.id) : task.labels;
   const status = claimStatus(claimsOn(labels, await d.store.getComments(task.id), verifierFor(d.cfg.provenanceSecret, task.id)), agent);
@@ -1158,7 +1186,7 @@ async function reconcile(d: Deps, cmd: Issue, lead: AgentKey, children: Issue[],
         role: "system",
         content: `You are ${AGENTS[lead].name}, the lead. Reconcile your team's results into one report for the owner: what was accomplished, where agents disagreed and which view the evidence supports, open risks, and any decisions only the owner can make. Keep sources. Reply in markdown.\n\n${RULES}`,
       },
-      { role: "user", content: `Command ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}\n\nResults:\n\n${results.join("\n\n")}` },
+      { role: "user", content: `Command ${cmd.identifier}: ${cmd.title}\n\n${cmd.description}\n\nResults:\n\n${results.join("\n\n")}${referenceContext(d, cmd)}` },
     ],
     PLAN_TOKENS,
     undefined,
@@ -1178,6 +1206,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
   const d: Deps = { ...deps, clients: runnableClients(deps.clients) };
   const report: TickReport = { active: d.cfg.active, planned: [], worked: [], reconciled: [], waiting: [], errors: [] };
   const issues = await d.store.listOpenAndRecent(d.cfg.linearTeamKey);
+  referenceIssues.set(d, issues);
   const byId = new Map(issues.map((i) => [i.id, i]));
 
   // A command whose sub-task list wasn't read in full is neither planned again (it may already have sub-tasks)
@@ -1273,7 +1302,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
   for (const cmd of newCommands) {
     try {
       {
-        const lead = await commandLead(d, cmd, report);
+        const lead = await commandLead(d, cmd, report, cmd.description + referenceContext(d, cmd));
         if (lead) await plan(d, cmd, lead, report);
       }
     } catch (e) {
@@ -1343,7 +1372,8 @@ export async function tick(deps: Deps): Promise<TickReport> {
     // A squadron agent held back by its own cap doesn't use up its model's one task this run; another agent may go.
     if (!member) busy.add(agent);
     // Check spend before claiming, so a budget-blocked agent never leaves a task stuck "in progress".
-    const est = estimateTokens(t.description) + imageUrlsIn(t.description).length * IMAGE_TOKENS + 1_000;
+    const knowledgeParent = t.parentId ? byId.get(t.parentId) : undefined;
+    const est = estimateTokens(t.description + referenceContext(d, t, knowledgeParent)) + imageUrlsIn(t.description).length * IMAGE_TOKENS + 1_000;
     const pre = member ? d.budget.checkMember(member.id, member.monthlyCapUsd, agent, est, stepTokensFor(agent), TASK_RESERVE_USD) : d.budget.check(agent, est, stepTokensFor(agent));
     if (!pre.ok) {
       report.waiting.push(`${t.identifier}: ${pre.reason}`);
@@ -1360,10 +1390,10 @@ export async function tick(deps: Deps): Promise<TickReport> {
           earlier.push({ identifier: s.identifier, title: s.title, result: latestResult(await d.store.getComments(s.id), s.identifier, verifierFor(d.cfg.provenanceSecret, s.id)) });
         }
         const context = stepContext(parent, t, earlier);
-        const probe: ChatMessage[] = [{ role: "user", content: `${t.title}\n\n${t.description}\n\n${context}` }];
+        const probe: ChatMessage[] = [{ role: "user", content: `${t.title}\n\n${t.description}\n\n${context}${referenceContext(d, t, parent)}` }];
         if (!(await startGoalRun(d, parent, agent, probe, `${AGENTS[agent].name} works step ${t.identifier}`, steps, report))) continue;
-        await work(d, t, agent, report, { context, holdForMerge: parent.identifier, goal: { id: parent.id, identifier: parent.identifier, stepCount: steps.length }, ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
-      } else await work(d, t, agent, report, { ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
+        await work(d, t, agent, report, { context, knowledgeParent: parent, holdForMerge: parent.identifier, goal: { id: parent.id, identifier: parent.identifier, stepCount: steps.length }, ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
+      } else await work(d, t, agent, report, { ...(knowledgeParent ? { knowledgeParent } : {}), ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
     } catch (e) {
       report.errors.push(`${t.identifier}: ${(e as Error).message}`);
     }
@@ -1385,7 +1415,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
       try {
         const steps = orderedSteps(cmd, byId);
         const results = await childResults(d, steps);
-        const input = `${cmd.title}\n\n${cmd.description}\n\n${results.join("\n\n")}`;
+        const input = `${cmd.title}\n\n${cmd.description}\n\n${results.join("\n\n")}${referenceContext(d, cmd)}`;
         const lead = await commandLead(d, cmd, report, input);
         if (lead) await reviewGoal(d, cmd, lead, steps, results, report);
       } catch (e) {
@@ -1397,7 +1427,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
       try {
         // Budget preflight must cover the full reconciliation prompt (command plus every child result).
         const results = await childResults(d, children);
-        const input = `${cmd.title}\n\n${cmd.description}\n\n${results.join("\n\n")}`;
+        const input = `${cmd.title}\n\n${cmd.description}\n\n${results.join("\n\n")}${referenceContext(d, cmd)}`;
         const lead = await commandLead(d, cmd, report, input);
         if (lead) await reconcile(d, cmd, lead, children, results, report);
       } catch (e) {
