@@ -8,6 +8,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isId = (v) => typeof v === "string" && UUID.test(v);
 
 const PROJECT_COLS = "id,name,created_at";
+const LIFECYCLE_COLS = PROJECT_COLS + ",archived_at,lifecycle_version";
 // Threads are read with "*" so the page keeps working before the `private` column exists (db/workspace.sql); a
 // thread whose flag is missing or unreadable is reported as private: null, and sharing treats it as private.
 const privacyOf = (t) => (t.private === true ? true : t.private === false ? false : null);
@@ -62,8 +63,10 @@ export function createSupabaseStore(env, f = fetch) {
     return rows[0];
   };
   return {
-    listProjects: () => call("GET", `ws_projects?select=${PROJECT_COLS}&order=created_at.desc&limit=200`),
-    getProject: async (id) => (await call("GET", `ws_projects?select=${PROJECT_COLS}&id=eq.${id}`))[0] ?? null,
+    listProjects: () => call("GET", `ws_projects?select=${LIFECYCLE_COLS}&archived_at=is.null&order=created_at.desc&limit=200`),
+    listArchivedProjects: () => call("GET", `ws_projects?select=${LIFECYCLE_COLS}&archived_at=not.is.null&order=archived_at.desc&limit=200`),
+    projectLifecycle: async (id, version, archive) => one(await call("POST", "rpc/ws_project_lifecycle", { p_id:id,p_version:version,p_archive:archive })),
+    getProject: async (id) => (await call("GET", `ws_projects?select=${PROJECT_COLS}&id=eq.${id}&archived_at=is.null`))[0] ?? null,
     createProject: async (name) => one(await call("POST", `ws_projects?select=${PROJECT_COLS}`, { name })),
     listThreads: async (projectId) =>
       (await call("GET", `ws_threads?select=*&project_id=eq.${projectId}&order=updated_at.desc&limit=200`)).map(thread),
@@ -158,10 +161,19 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
   const now = () => new Date(clock++).toISOString();
   const byNewest = (k) => (a, b) => (a[k] < b[k] ? 1 : -1);
   return {
-    listProjects: async () => [...projects].sort(byNewest("created_at")),
-    getProject: async (id) => projects.find((p) => p.id === id) ?? null,
+    listProjects: async () => projects.filter(p=>!p.archived_at).sort(byNewest("created_at")),
+    listArchivedProjects: async () => projects.filter(p=>p.archived_at).sort(byNewest("archived_at")),
+    projectLifecycle: async (id,version,archive) => {
+      const p=projects.find(x=>x.id===id);
+      if(!p) return {status:"not_found",project:null};
+      if(p.lifecycle_version!==version) return {status:"stale",project:null};
+      if(Boolean(p.archived_at)===archive) return {status:"wrong_state",project:null};
+      if(archive && [threads,notes,agents,connectors].some(rows=>rows.some(x=>x.project_id===id))) return {status:"not_empty",project:null};
+      p.archived_at=archive?now():null;p.lifecycle_version=randomUUID();return {status:"ok",project:{...p}};
+    },
+    getProject: async (id) => projects.find((p) => p.id === id && !p.archived_at) ?? null,
     createProject: async (name) => {
-      const p = { id: randomUUID(), name, created_at: now() };
+      const p = { id: randomUUID(), name, created_at: now(), archived_at:null, lifecycle_version:randomUUID() };
       projects.push(p);
       return p;
     },
