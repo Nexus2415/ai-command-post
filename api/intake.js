@@ -149,8 +149,11 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
     if (intent !== "objective" || !isId(body.workspaceProjectId)) return error(400, "Invalid workspace objective.");
     if (!workspaceConfigured(env)) return error(503, "Workspace connection is unavailable.");
     try {
-      const project = await createSupabaseStore(env,f).getProject(body.workspaceProjectId.toLowerCase());
+      const store = createSupabaseStore(env,f);
+      const project = await store.getProject(body.workspaceProjectId.toLowerCase());
       if (!project || project.id !== body.workspaceProjectId.toLowerCase()) return error(404, "Workspace project not found.");
+      const control = await store.getControl();
+      if (control?.stopped !== false) return error(409, "Work is stopped or its control state is unknown. Nothing was filed.");
       link = workspaceMarker(env.ACP_SITE_PASSWORD,id,project.id) + "\n";
     } catch { return error(502, "Workspace project could not be verified; nothing was filed."); }
   }
