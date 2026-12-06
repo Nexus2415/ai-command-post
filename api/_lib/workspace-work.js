@@ -1,6 +1,12 @@
 // Owner-created workspace-to-Linear display linkage. Not an execution grant.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { isId } from "./workspace-store.js";
+// Separate from login credentials. Existing engine provenance key is domain-separated here; old verification keys may be retained on rotation.
+export function workspaceLinkKeys(env){
+  const current=String(env.ACP_PROVENANCE_SECRET||env.ACP_PROVENCE_SECRET||"").trim();
+  const old=String(env.ACP_WORKSPACE_LINK_PREVIOUS_KEYS||"").split(",").map(s=>s.trim()).filter(s=>s.length>=32).slice(0,8);
+  return {current:current.length>=32?current:null,verify:[...new Set([current,...old].filter(s=>s.length>=32))]};
+}
 const marker = /^<!-- acp-workspace:v1:([a-f0-9-]{36}):([a-f0-9]{64}) -->$/;
 const mac = (secret, issueId, projectId) => createHmac("sha256",secret).update("acp-workspace-display-v1:"+issueId+":"+projectId).digest("hex");
 export function workspaceMarker(secret,issueId,projectId){
@@ -8,9 +14,9 @@ export function workspaceMarker(secret,issueId,projectId){
   return "<!-- acp-workspace:v1:"+projectId.toLowerCase()+":"+mac(secret,issueId.toLowerCase(),projectId.toLowerCase())+" -->";
 }
 export function workspaceRoot(issue,secret){
-  if(!secret||!isId(issue?.id)||typeof issue?.description!=="string"||issue.parent?.identifier||! /^\s*\[Objective\]/i.test(issue.title||""))return null;
+  const keys=Array.isArray(secret)?secret:[secret];
+  if(!keys.some(Boolean)||!isId(issue?.id)||typeof issue?.description!=="string"||issue.parent?.identifier||! /^\s*\[Objective\]/i.test(issue.title||""))return null;
   const line=issue.description.split("\n")[0], m=marker.exec(line);
   if(!m||!isId(m[1]))return null;
-  const expected=mac(secret,issue.id.toLowerCase(),m[1]);
-  return timingSafeEqual(Buffer.from(m[2],"hex"),Buffer.from(expected,"hex"))?m[1]:null;
+  return keys.some(k=>k&&timingSafeEqual(Buffer.from(m[2],"hex"),Buffer.from(mac(k,issue.id.toLowerCase(),m[1]),"hex")))?m[1]:null;
 }
