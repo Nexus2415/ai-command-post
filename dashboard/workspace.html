@@ -214,7 +214,7 @@ details.file pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;ov
           <label for="projectPrompt">What should Arnexyia accomplish?</label>
           <textarea id="projectPrompt" maxlength="4000" rows="4" required placeholder="Research, build, test and prepare a product for my review…"></textarea>
           <p class="note">Start work files an objective in the shared operations board; only this prompt and an opaque project reference are sent. Existing execution, spending and approval limits apply.</p>
-          <button class="btn" id="projectStart" type="submit">Start work</button>
+          <div class="row"><button class="btn" id="projectStart" type="submit">Start work</button><button class="btn ghost" id="projectResolve" type="button" hidden>Verify submitted work</button></div>
           <p id="projectSubmitStatus" class="note" role="status"></p>
         </form>
         <section aria-labelledby="projectActivityTitle">
