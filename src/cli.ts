@@ -55,7 +55,7 @@ async function main() {
       remote = "unreadable";
     }
   }
-  const budget = new Budget({ capUsd: cfg.monthlyBudgetUsd, path: cfg.ledgerPath, resetMonth: cfg.ledgerResetMonth, remote, settleActual: cfg.settleActualUsage });
+  const budget = new Budget({ capUsd: cfg.monthlyBudgetUsd, path: cfg.ledgerPath, resetMonth: cfg.ledgerResetMonth, remote: structuredClone(remote), settleActual: cfg.settleActualUsage });
 
   // Each AI acts on GitHub as its own app when one is set up, otherwise through the shared token.
   const tokens = createTokenSource({ apps: cfg.githubApps, sharedToken: cfg.keys.github });
