@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PROJECT_ID } from "../api/_lib/console-state.js";
-import { Budget, LEDGER_TITLE, ledgerContent, ledgerFromContent, type LedgerState } from "../src/budget.ts";
+import { Budget, LedgerCheckpoint, LEDGER_TITLE, ledgerContent, ledgerFromContent, type LedgerState } from "../src/budget.ts";
 import { loadConfig } from "../src/config.ts";
 import { DryRunStore, LinearStore, type TaskStore } from "../src/linear.ts";
 import { STATUS_TITLE } from "../api/_lib/engine-status.js";
@@ -252,4 +252,17 @@ test("an active run saves the trusted ledger to Linear; an untrusted one is neve
   const { r, log } = await run(new Budget({ capUsd: 0, path: null, now }), async () => { throw new Error("Linear 500"); });
   assert.deepEqual(r.errors, []);
   assert.ok(log.some(l => l.includes("spend ledger not saved to Linear: Linear 500")));
+});
+
+test("checkpoint preserves the actual remote read when Budget normalizes settled charges", async () => {
+  const state: LedgerState = { month:"2026-10", entries:[{...entry("2026-10-02T00:00:00Z",0.012),id:"synthetic-reservation",reportedUsd:0.003}] };
+  let durable: unknown = structuredClone(state);
+  const remote=structuredClone(durable);
+  const budget=new Budget({capUsd:1,path:null,now,remote:structuredClone(remote),settleActual:true});
+  const checkpoint=new LedgerCheckpoint({read:async()=>structuredClone(durable),write:async content=>{durable=ledgerFromContent(content);}},remote);
+  assert.equal(budget.spentUsd(),0.003);
+  assert.deepEqual(remote,state);
+  await checkpoint.save(budget.snapshot());
+  assert.deepEqual(durable,budget.snapshot());
+  assert.equal(checkpoint.failure,null);
 });
