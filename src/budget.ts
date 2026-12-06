@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { AgentKey } from "./config.ts";
 
 /**
@@ -323,4 +324,31 @@ function validLedger(v: unknown): v is LedgerState {
 /** Rough token estimate (≈4 chars/token) used only for the pre-call budget check. */
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
+}
+
+/** Existing Linear ledger, checkpointed for the serialized production engine.
+ * This is not a transactional multi-writer broker. Detect divergence, stop on uncertainty,
+ * and never dispatch after a failed write or mismatched readback. */
+export class LedgerCheckpoint {
+  private expected: unknown;
+  private problem: string | null = null;
+  get failure(): string | null { return this.problem; }
+  constructor(private readonly port: { read: () => Promise<unknown>; write: (content: string) => Promise<void> }, initial: unknown) {
+    this.expected = structuredClone(initial);
+  }
+  async save(state: LedgerState): Promise<void> {
+    if (this.problem) throw new Error(this.problem);
+    try {
+      const before = await this.port.read();
+      if (!isDeepStrictEqual(before, this.expected)) throw new Error("durable spend ledger changed since its last confirmed read");
+      if (isDeepStrictEqual(before,state)) return;
+      await this.port.write(ledgerContent(state));
+      const after = await this.port.read();
+      if (!isDeepStrictEqual(after,state)) throw new Error("durable spend ledger write could not be verified");
+      this.expected = structuredClone(after);
+    } catch (e) {
+      this.problem = "Paid execution held: durable spend checkpoint failed (" + (e instanceof Error ? e.message : "unknown failure") + ")";
+      throw new Error(this.problem);
+    }
+  }
 }
