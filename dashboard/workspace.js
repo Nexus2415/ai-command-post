@@ -8,6 +8,8 @@
   let projectId = null, threadId = null, busy = false, status = null, files = [], lastState = null, threadPrivate = null;
   // Images and PDFs uploaded to the open thread for the next message (ids from upload_file), up to 3.
   let uploads = [];
+  let projectName = "", workOverview = null, workLoading = false, workWatcher = null;
+  const workDrafts = new Map();
   // While an answer is on its way: the label of the working indicator under your message (null when idle), and the
   // newest message of yours the server has saved, so a failed send knows whether your text still needs restoring.
   let working = null, lastUserSaved = "";
@@ -72,7 +74,7 @@
   async function loadProjects() {
     const { projects } = await post("list_projects");
     renderList($("pList"), projects, "No projects yet. Click New to start one.", projectId,
-      (p) => p.name, (p) => "Created " + when(p.created_at), (p) => openProject(p.id));
+      (p) => p.name, (p) => "Created " + when(p.created_at), (p) => guard(async () => { await openProject(p.id,p.name); })());
   }
 
   const money = (n) => "$" + Number(n || 0).toFixed(2);
@@ -92,14 +94,114 @@
       (b.threadSpent == null ? "" : " · This thread " + money(b.threadSpent) + " of " + money(b.thread));
   }
 
-  async function openProject(id) {
-    projectId = id; threadId = null;
+  async function openProject(id,name) {
+    if (projectId && !$("projectWork").hidden) {
+      const old = workDrafts.get(projectId) || {};
+      workDrafts.set(projectId,{...old,text:$("projectPrompt").value});
+    }
+    projectId = id; projectName = name || "Project"; threadId = null;
     $("tNew").disabled = false;
     $("notes").hidden = false;
     closeThread();
     $("agents").hidden = false;
-    await Promise.all([loadProjects(), loadThreads(), loadNotes(), loadAgents()]);
+    showProjectWork();
+    setDrawer(false);
+    await Promise.all([loadProjects(), loadThreads(), loadNotes(), loadAgents(), refreshProjectWork()]);
   }
+
+  function showProjectWork() {
+    if (!projectId) return;
+    $("projectWork").hidden=false;
+    $("welcome").hidden=true;
+    $("cH").textContent=projectName;
+    $("projectWorkTitle").textContent=projectName;
+    const draft=workDrafts.get(projectId);
+    $("projectPrompt").value=draft?.text || "";
+    $("projectPrompt").readOnly=!!draft?.key;
+    $("projectResolve").hidden=!draft?.key;
+    $("projectSubmitStatus").textContent=draft?.message || "";
+    renderProjectWork(workOverview);
+  }
+  function renderProjectWork(o) {
+    const W=window.ACPWork;
+    if (!projectId || $("projectWork").hidden || !W) return;
+    if (!o) {
+      $("projectFresh").textContent="Work activity unavailable. Refresh to verify.";
+      $("projectWorkList").replaceChildren();
+      return;
+    }
+    const items=W.projectTasks(o,projectId);
+    $("projectFresh").textContent="Recorded in Linear at "+when(o.fetchedAt)+". "+
+      (o.hasNextPage?"Only a partial board was read. ":"")+
+      (o.workspaceLinksVerified!==true?"Some project associations cannot be verified. Check All work; absence is not proof of no work. ":"")+
+      "Task states and reported relationships; live work is shown only with a current heartbeat. Open a row for evidence.";
+    W.renderRows($("projectWorkList"),items,o.activity,o.hasNextPage||o.workspaceLinksVerified!==true?"No verified linked work in this incomplete read.":"No linked objectives in this snapshot. Start work above.");
+  }
+  async function refreshProjectWork() {
+    if(workWatcher)return workWatcher.refresh();
+    if (workLoading || !window.ACPWork) return;
+    workLoading=true;
+    try {
+      workOverview=await window.ACPWork.load();
+      renderProjectWork(workOverview);
+      if(!workWatcher) {
+        workWatcher=window.ACPWork.watchActivity(workOverview,o=>{workOverview=o;renderProjectWork(o);},()=>{
+          workOverview=null;renderProjectWork(null);
+        });
+      }
+    } catch {
+      workOverview=null;renderProjectWork(null);
+    } finally {workLoading=false;}
+  }
+  // One explicit owner submit, no chat/model routing or automatic dispatch. Keep uncertain keys
+  // on the same immutable draft; a failed confirmation must not silently create another objective.
+  $("projectWorkForm").addEventListener("submit", async ev=>{
+    ev.preventDefault();
+    if(!projectId||busy||halted)return;
+    const id=projectId, text=$("projectPrompt").value.trim();
+    if(!text||text.length>4000)return;
+    let draft=workDrafts.get(id);
+    if(draft?.key&&draft.text!==text){say("Resolve the unconfirmed earlier submission before changing this draft.","warn");return;}
+    if(!draft?.key){
+      if(!window.confirm("Start this objective for "+projectName+"? Your prompt will be filed in the shared operations board."))return;
+      draft={text,key:crypto.randomUUID(),message:""};
+      workDrafts.set(id,draft);
+    }
+    busy=true;$("projectStart").disabled=true;$("projectPrompt").readOnly=true;$("projectResolve").hidden=false;$("projectResolve").disabled=true;
+    try {
+      const r=await fetch("/api/intake",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({intent:"objective",text,idempotencyKey:draft.key,workspaceProjectId:id}),signal:AbortSignal.timeout(30000)});
+      const j=await r.json().catch(()=>({}));
+      if(r.status===401&&window.ACPSession){window.ACPSession.expired();return;}
+      if(!r.ok||!window.ACPWork.validIssueId(j.identifier))throw Error(j.error||"Submission not confirmed.");
+      workDrafts.delete(id);
+      if(projectId===id){
+        $("projectPrompt").value="";$("projectPrompt").readOnly=false;$("projectResolve").hidden=true;
+        $("projectSubmitStatus").textContent=j.identifier+" filed. Execution has not been verified.";
+      }
+      await refreshProjectWork();
+    } catch(e){
+      draft.message="Not confirmed. Check the work board before retrying this same draft. "+e.message;
+      if(projectId===id)$("projectSubmitStatus").textContent=draft.message;
+    } finally {busy=false;$("projectStart").disabled=halted;$("projectResolve").disabled=false;}
+  });
+  $("projectResolve").addEventListener("click",async()=>{
+    const id=projectId, draft=workDrafts.get(id);
+    if(busy||!draft?.key)return;
+    busy=true;$("projectResolve").disabled=true;$("projectStart").disabled=true;
+    try{
+      const r=await fetch("/api/console",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({action:"workspace_submission",workspaceProjectId:id,idempotencyKey:draft.key}),signal:AbortSignal.timeout(25000)});
+      const j=await r.json().catch(()=>({}));
+      if(r.status===401&&window.ACPSession){window.ACPSession.expired();return;}
+      if(!r.ok||j.associationVerified!==true||j.workspaceProjectId!==id||!window.ACPWork.validIssueId(j.identifier))throw Error(j.error||"Submission still unknown.");
+      workDrafts.delete(id);
+      if(projectId===id){$("projectPrompt").value="";$("projectPrompt").readOnly=false;$("projectResolve").hidden=true;$("projectSubmitStatus").textContent=j.identifier+" exists and is linked to this project. Original request contents and execution are not verified.";}
+      await refreshProjectWork();
+    }catch(e){draft.message="Not resolved. Keep the original submission reference. "+e.message;if(projectId===id)$("projectSubmitStatus").textContent=draft.message;}
+    finally{busy=false;$("projectResolve").disabled=false;$("projectStart").disabled=halted;}
+  });
+  $("projectRefresh").addEventListener("click",()=>refreshProjectWork());
+  $("projectChat").addEventListener("click",()=>{ $("chatSection").open=true;setDrawer(true);$("tNew").focus(); });
+
 
   // Project memory: the owner's notes, and facts the AIs saved from shared threads. A fact from a reply that used
   // the web, a tool or another thread waits here until the owner keeps it; no AI reads it before then.
@@ -187,7 +289,8 @@
 
   function closeThread() {
     stopSpeaking();
-    $("cH").textContent = "No thread open";
+    $("cH").textContent = "Projects";
+    $("projectWork").hidden=true;
     $("cModel").hidden = true;
     $("cPrivacy").hidden = true;
     $("cForm").hidden = true;
@@ -198,10 +301,14 @@
   }
 
   async function openThread(id) {
+    if (!$("projectWork").hidden && projectId) {
+      const draft=workDrafts.get(projectId)||{}; workDrafts.set(projectId,{...draft,text:$("projectPrompt").value});
+    }
     if (id !== threadId) { stopSpeaking(); uploads = []; showFiles(); }
     threadId = id;
     const { thread, messages } = await post("get_thread", { threadId: id });
     $("welcome").hidden = true;
+    $("projectWork").hidden = true;
     setDrawer(false);
     $("cH").textContent = thread.title;
     const chip = $("cModel"); chip.hidden = false; chip.dataset.model = thread.model;
@@ -590,7 +697,7 @@
   $("pForm").addEventListener("submit", guard(async () => {
     const { project } = await post("create_project", { name: $("pName").value });
     $("pName").value = ""; toggle("pForm", "pName", false);
-    await openProject(project.id);
+    await openProject(project.id,project.name);
   }));
   $("nForm").addEventListener("submit", guard(async () => {
     await post("add_note", { projectId, content: $("nText").value });
@@ -812,6 +919,7 @@
     // Runs before the stop request is sent, so only the page's earlier requests are cancelled.
     if (halted && s.local) for (const c of [...inflight]) c.abort();
     $("cSend").disabled = halted;
+    $("projectStart").disabled = halted || busy;
     $("cRetry").disabled = halted;
     $("cDiscuss").disabled = halted;
     for (const b of $("aList").querySelectorAll(".btn:not(.reject)")) b.disabled = halted;

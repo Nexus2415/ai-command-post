@@ -4,6 +4,9 @@ import { engineStatusRead } from "./_lib/engine-status.js";
 import { activityReport, readSnapshot } from "./_lib/worker-activity.js";
 import { hasSitePassword, isCrossSite } from "./_lib/site-auth.js";
 import { reviewStatuses } from "./_lib/review-status.js";
+import { workspaceRoot, workspaceLinkKeys } from "./_lib/workspace-work.js";
+import { issueIdFor } from "./intake.js";
+import { isId } from "./_lib/workspace-store.js";
 
 const LINEAR = "https://api.linear.app/graphql";
 const FIELDS = `id identifier title url priority updatedAt completedAt
@@ -12,7 +15,7 @@ const FIELDS = `id identifier title url priority updatedAt completedAt
 const OVERVIEW = `query ConsoleOverview($team: ID!, $project: ID!) {
   issues(first: 250, orderBy: updatedAt, filter: {
     team: { id: { eq: $team } }, project: { id: { eq: $project } }
-  }) { nodes { ${FIELDS} } pageInfo { hasNextPage } }
+  }) { nodes { ${FIELDS} description } pageInfo { hasNextPage } }
 }`;
 // ARN-145: "done" result comments, read only for tasks with no single AI owner, so the board can say who reported
 // finishing them. One extra read, capped; if it fails the board still loads and the result reads "not recorded".
@@ -95,7 +98,7 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
     if (!body || typeof body !== "object" || Array.isArray(body)) return error(400, "Invalid request.");
     if (Buffer.byteLength(JSON.stringify(body)) > 8192) return error(413, "Request too large.");
   } catch { return error(400, "Invalid JSON."); }
-  if (!["overview", "thread"].includes(body.action)) return error(400, "Unsupported read action.");
+  if (!["overview", "thread", "workspace_submission"].includes(body.action)) return error(400, "Unsupported read action.");
   // Scope is never accepted from the browser, even if the supplied ID happens to be valid.
   if (["team", "teamId", "project", "projectId", "url"].some(k => Object.hasOwn(body, k))) {
     return error(400, "Scope is fixed by the server.");
@@ -104,6 +107,16 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
     return error(400, "Invalid issue identifier.");
   }
   try {
+    const linkKeys=workspaceLinkKeys(env);
+    if(body.action==="workspace_submission"){
+      if(!isId(body.workspaceProjectId)||typeof body.idempotencyKey!=="string"||!/^[A-Za-z0-9_-]{16,64}$/.test(body.idempotencyKey))return error(400,"Invalid submission reference.");
+      if(!linkKeys.verify.length)return error(503,"Project work verification unavailable.");
+      const id=issueIdFor(body.idempotencyKey);
+      const data=await gql(env,f,`query WorkspaceSubmission($id: String!){issue(id:$id){id identifier title description team{id} project{id} parent{identifier}}}`,{id});
+      const row=data.issue;
+      if(!row||row.id!==id||!inScope(row)||workspaceRoot(row,linkKeys.verify)!==body.workspaceProjectId.toLowerCase()||!/^ARN-[1-9]\d{0,8}$/.test(row.identifier))return error(409,"Submission could not be verified. Do not resubmit with a new key.");
+      return {status:200,body:{identifier:row.identifier,workspaceProjectId:body.workspaceProjectId.toLowerCase(),associationVerified:true}};
+    }
     if (body.action === "overview") {
       // Live worker activity (ARN-163) is read beside the board; its own failure only makes every AI "unknown".
       const [data, engine, snapshot] = await Promise.all([
@@ -126,8 +139,17 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
       const board = overviewOf(nodes, now().toISOString(), data.issues.pageInfo.hasNextPage);
       // ARN-176: where each task's pull request is in the review loop, read from the same snapshot.
       const reviews = reviewStatuses(board.issues);
-      const issues = board.issues.map(it => (reviews.has(it.id) ? { ...it, review: reviews.get(it.id) } : it));
-      return { status: 200, body: { ...board, issues, ...engine, activity } };
+      const source = new Map(nodes.map(n => [n.identifier,n]));
+      const issues = board.issues.map(it => {
+        const raw = source.get(it.id);
+        const workspaceProjectId = workspaceRoot(raw,linkKeys.verify);
+        // Goals are top-level Linear issues. This marker is a reported relationship, not authenticated execution.
+        const objectiveLink = !it.parent && /^\s*\[Goal\]/i.test(it.title) && typeof raw?.description === "string"
+          ? /^<!-- acp-objective: (ARN-[1-9]\d{0,8}) -->\n/.exec(raw.description)?.[1] : null;
+        return {...it,...(reviews.has(it.id)?{review:reviews.get(it.id)}:{}),
+          ...(workspaceProjectId?{workspaceProjectId}:{}),...(objectiveLink?{objectiveLink}:{})};
+      });
+      return { status: 200, body: { ...board, issues, ...engine, activity, workspaceLinksVerified: linkKeys.verify.length>0 && !nodes.some(n=>typeof n.description==="string" && n.description.startsWith("<!-- acp-workspace:") && !workspaceRoot(n,linkKeys.verify)) } };
     }
     const data = await gql(env, f, THREAD, { identifier: body.identifier });
     if (!data.issue || !inScope(data.issue)) return error(404, "Issue not found in this operation.");
