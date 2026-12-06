@@ -4,6 +4,7 @@ import { engineStatusRead } from "./_lib/engine-status.js";
 import { activityReport, readSnapshot } from "./_lib/worker-activity.js";
 import { hasSitePassword, isCrossSite } from "./_lib/site-auth.js";
 import { reviewStatuses } from "./_lib/review-status.js";
+import { workspaceRoot } from "./_lib/workspace-work.js";
 
 const LINEAR = "https://api.linear.app/graphql";
 const FIELDS = `id identifier title url priority updatedAt completedAt
@@ -12,7 +13,7 @@ const FIELDS = `id identifier title url priority updatedAt completedAt
 const OVERVIEW = `query ConsoleOverview($team: ID!, $project: ID!) {
   issues(first: 250, orderBy: updatedAt, filter: {
     team: { id: { eq: $team } }, project: { id: { eq: $project } }
-  }) { nodes { ${FIELDS} } pageInfo { hasNextPage } }
+  }) { nodes { ${FIELDS} description } pageInfo { hasNextPage } }
 }`;
 // ARN-145: "done" result comments, read only for tasks with no single AI owner, so the board can say who reported
 // finishing them. One extra read, capped; if it fails the board still loads and the result reads "not recorded".
@@ -126,7 +127,16 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
       const board = overviewOf(nodes, now().toISOString(), data.issues.pageInfo.hasNextPage);
       // ARN-176: where each task's pull request is in the review loop, read from the same snapshot.
       const reviews = reviewStatuses(board.issues);
-      const issues = board.issues.map(it => (reviews.has(it.id) ? { ...it, review: reviews.get(it.id) } : it));
+      const source = new Map(nodes.map(n => [n.identifier,n]));
+      const issues = board.issues.map(it => {
+        const raw = source.get(it.id);
+        const workspaceProjectId = workspaceRoot(raw,env.ACP_SITE_PASSWORD);
+        // Goals are top-level Linear issues. This marker is a reported relationship, not authenticated execution.
+        const objectiveLink = !it.parent && /^\s*\[Goal\]/i.test(it.title) && typeof raw?.description === "string"
+          ? /^<!-- acp-objective: (ARN-[1-9]\d{0,8}) -->\n/.exec(raw.description)?.[1] : null;
+        return {...it,...(reviews.has(it.id)?{review:reviews.get(it.id)}:{}),
+          ...(workspaceProjectId?{workspaceProjectId}:{}),...(objectiveLink?{objectiveLink}:{})};
+      });
       return { status: 200, body: { ...board, issues, ...engine, activity } };
     }
     const data = await gql(env, f, THREAD, { identifier: body.identifier });
