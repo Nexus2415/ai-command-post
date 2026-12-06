@@ -67,7 +67,22 @@
   const validOverview = o => !!o && Array.isArray(o.issues) && typeof o.hasNextPage === "boolean" && Number.isFinite(Date.parse(o.fetchedAt)) && o.issues.every(it => it && validIssueId(it.id) && Object.hasOwn(RANK,it.lane)) && new Set(o.issues.map(it => it.id)).size === o.issues.length;
   // ARN-176: the review loop line the server derived from Linear (api/_lib/review-status.js). Plain text only.
   const reviewText = it => (typeof it?.review?.text === "string" && it.review.text.length <= 80 ? it.review.text : "");
-  const api = { reviewText, counts, tab, activeWork, ownerName, resultBy, label, safeUrl, greeting, TABS, taskLive, validIssueId, validThread, validOverview };
+  // Signed roots are supplied by the server. Goal links and child relationships are reported
+  // by Linear, not a claim of authenticated execution. Never infer association from a title.
+  function projectTasks(o, projectId) {
+    if (typeof projectId !== "string" || !/^[a-f0-9-]{36}$/i.test(projectId)) return [];
+    const all = tasksOf(o), found = new Set(all.filter(i => i.workspaceProjectId === projectId).map(i => i.id));
+    for (let n=0; n<all.length; n++) {
+      let changed=false;
+      for (const i of all) {
+        if (found.has(i.id) || i.workspaceProjectId && i.workspaceProjectId !== projectId) continue;
+        if (found.has(i.parent) || found.has(i.objectiveLink)) { found.add(i.id); changed=true; }
+      }
+      if (!changed) break;
+    }
+    return all.filter(i=>found.has(i.id)).sort(byUrgency);
+  }
+  const api = { projectTasks, reviewText, counts, tab, activeWork, ownerName, resultBy, label, safeUrl, greeting, TABS, taskLive, validIssueId, validThread, validOverview };
   root.ACPWork = api;
   if (typeof document === "undefined") return;
 
