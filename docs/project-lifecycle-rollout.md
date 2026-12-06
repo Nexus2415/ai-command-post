@@ -4,9 +4,9 @@ This draft adds reversible archive/restore for **empty** projects in the existin
 
 The SQL uses an expected UUID revision and a parent row lock; project-scoped child creation takes a conflicting share lock and refuses archived parents. The service-only invoker RPC checks scope and emptiness before updating one row. Authentication and same-origin validation remain the existing workspace handler's responsibility. The browser confirms each action and consumes a verified receipt.
 
-## Release prerequisites (not performed by this PR)
+## Release prerequisites (not yet verified)
 - Review exact head, including all project references and optional document artifacts, verify schema/role identity in ACP's own database. Never use OpsDesk or City storage.
-- Run full validate and execute actual SQL on disposable PostgreSQL with synthetic roles/data. Test ACLs, RLS, archive/restore and ABA replay, wrong IDs, all nonempty cases, retained spend/approval records and two sessions racing thread/agent creation against archive in both lock orders. Check migration idempotency and failure rollback. Node fake tests are not database proof.
+- Run full validate and the added test/project-lifecycle-pg.py in the existing Validate job, using an isolated local PostgreSQL cluster with synthetic roles/data. A green exact-head database-test receipt is required; synthetic backend table privileges do not prove the live workload identity. Test ACLs, RLS, archive/restore and ABA replay, wrong IDs, all nonempty cases, retained spend/approval records and two sessions racing thread/agent creation against archive in both lock orders. Check migration idempotency and failure rollback. Node fake tests are not database proof.
 - Obtain separate owner approval before applying schema. New application queries require the additive columns and RPC; apply and verify the reviewed schema before deploying the app. Do not merge/deploy on the assumption the schema is present. No production data, schema or permission change is authorized here.
 - Check iPhone/desktop confirmation, error messages, restoration and existing chat/task controls. Reconcile with ARN-259 if the navigation PR lands first.
 
