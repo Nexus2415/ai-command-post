@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { handle, issueIdFor, PROJECT_ID, TEAM_ID } from "../api/intake.js";
-import { workspaceMarker, workspaceRoot } from "../api/_lib/workspace-work.js";
+import { handle as consoleHandle } from "../api/console.js";
+import { workspaceMarker, workspaceRoot, workspaceLinkKeys } from "../api/_lib/workspace-work.js";
 const PID="a1234567-1234-4234-8234-123456789abc", KEY="synthetic-key-1234567890", ID=issueIdFor(KEY);
-const env={ACP_SITE_PASSWORD:"synthetic",LINEAR_API_KEY:"synthetic",ACP_DEFAULT_LEAD:"claude",ACP_INTAKE_ALLOWED_LEADS:"claude",ACP_WORKSPACE_DB_URL:"https://synthetic.supabase.co",ACP_WORKSPACE_DB_KEY:"synthetic"};
+const env={ACP_SITE_PASSWORD:"synthetic",ACP_PROVENANCE_SECRET:"s".repeat(32),LINEAR_API_KEY:"synthetic",ACP_DEFAULT_LEAD:"claude",ACP_INTAKE_ALLOWED_LEADS:"claude",ACP_WORKSPACE_DB_URL:"https://synthetic.supabase.co",ACP_WORKSPACE_DB_KEY:"synthetic"};
 const req=(body:object)=>({method:"POST",headers:{"x-acp-password":"synthetic",origin:"https://acp.example",host:"acp.example"},body});
 const body={intent:"objective",text:"Build a synthetic workbook",workspaceProjectId:PID,idempotencyKey:KEY};
 test("project work uses fixed intake scope and signs an opaque association, never exports project name or notes",async()=>{
@@ -19,7 +20,7 @@ test("project work uses fixed intake scope and signs an opaque association, neve
   }) as typeof fetch;
   assert.equal((await handle(req(body),env,f)).status,201);
   assert.equal(input.teamId,TEAM_ID);assert.equal(input.projectId,PROJECT_ID);
-  assert.equal(workspaceRoot({id:ID,title:input.title,description:input.description},env.ACP_SITE_PASSWORD),PID);
+  assert.equal(workspaceRoot({id:ID,title:input.title,description:input.description},env.ACP_PROVENANCE_SECRET),PID);
   assert.doesNotMatch(input.description,/private project name/);
   assert.match(input.description,/Build a synthetic workbook/);
 });
@@ -40,14 +41,14 @@ test("missing project, stopped or unknown control and unauthorized lead never fi
   }
 });
 test("signed root rejects copied or forged links and non-objectives",()=>{
-  const d=workspaceMarker(env.ACP_SITE_PASSWORD,ID,PID)+"\nSynthetic";
-  assert.equal(workspaceRoot({id:ID,title:"[Objective] work",description:d},env.ACP_SITE_PASSWORD),PID);
+  const d=workspaceMarker(env.ACP_PROVENANCE_SECRET,ID,PID)+"\nSynthetic";
+  assert.equal(workspaceRoot({id:ID,title:"[Objective] work",description:d},env.ACP_PROVENANCE_SECRET),PID);
   for(const i of [
     {id:issueIdFor("different-key-123456"),title:"[Objective] work",description:d},
     {id:ID,title:"[Goal] work",description:d},
     {id:ID,title:"[Objective] work",description:"text\n"+d},
     {id:ID,title:"[Objective] work",description:d,parent:{identifier:"ARN-1"}},
-  ])assert.equal(workspaceRoot(i,env.ACP_SITE_PASSWORD),null);
+  ])assert.equal(workspaceRoot(i,env.ACP_PROVENANCE_SECRET),null);
 });
 test("activity follows signed root and reported lineage, not title or another project",()=>{
   const context:any={};runInNewContext(readFileSync(new URL("../dashboard/work.js",import.meta.url),"utf8"),context);
@@ -61,4 +62,25 @@ test("primary workspace has one explicit work prompt, activity, stop and optiona
   assert.match(js,/intent:"objective",text,idempotencyKey:draft.key,workspaceProjectId:id/);
   assert.match(js,/window.confirm\("Start this objective/);
   assert.match(js,/Execution has not been verified/);
+});
+
+test("password rotation preserves associations and historical signing keys verify older roots",()=>{
+  const row={id:ID,title:"[Objective] work",description:workspaceMarker(env.ACP_PROVENANCE_SECRET,ID,PID)};
+  assert.equal(workspaceRoot(row,workspaceLinkKeys({...env,ACP_SITE_PASSWORD:"rotated"}).verify),PID);
+  assert.equal(workspaceRoot(row,workspaceLinkKeys({...env,ACP_PROVENANCE_SECRET:"t".repeat(32),ACP_WORKSPACE_LINK_PREVIOUS_KEYS:env.ACP_PROVENANCE_SECRET}).verify),PID);
+  assert.equal(workspaceRoot(row,workspaceLinkKeys({...env,ACP_PROVENANCE_SECRET:""}).verify),null);
+});
+test("lost receipt can be resolved by read-only exact issue UUID and signed project association",async()=>{
+  const request=req({action:"workspace_submission",workspaceProjectId:PID,idempotencyKey:KEY});
+  let calls=0;
+  const f=(async (_url:any,init:any)=>{
+    calls++;
+    const {query,variables}=JSON.parse(init.body);
+    assert.match(query,/query WorkspaceSubmission/);
+    assert.equal(variables.id,ID);
+    return Response.json({data:{issue:{id:ID,identifier:"ARN-99",title:"[Objective] work",description:workspaceMarker(env.ACP_PROVENANCE_SECRET,ID,PID),team:{id:TEAM_ID},project:{id:PROJECT_ID},parent:null}}});
+  }) as typeof fetch;
+  assert.deepEqual((await consoleHandle(request,env,f)).body,{identifier:"ARN-99",workspaceProjectId:PID,associationVerified:true});
+  assert.equal((await consoleHandle(req({...request.body,workspaceProjectId:"b1234567-1234-4234-8234-123456789abc"}),env,f)).status,409);
+  assert.equal(calls,2);
 });
