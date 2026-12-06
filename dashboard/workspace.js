@@ -180,7 +180,7 @@
     } catch(e){
       draft.message="Not confirmed. Check the work board before retrying this same draft. "+e.message;
       if(projectId===id)$("projectSubmitStatus").textContent=draft.message;
-    } finally {busy=false;$("projectStart").disabled=false;}
+    } finally {busy=false;$("projectStart").disabled=halted;}
   });
   $("projectRefresh").addEventListener("click",()=>refreshProjectWork());
   $("projectChat").addEventListener("click",()=>{ $("chatSection").open=true;setDrawer(true);$("tNew").focus(); });
@@ -284,6 +284,9 @@
   }
 
   async function openThread(id) {
+    if (!$("projectWork").hidden && projectId) {
+      const draft=workDrafts.get(projectId)||{}; workDrafts.set(projectId,{...draft,text:$("projectPrompt").value});
+    }
     if (id !== threadId) { stopSpeaking(); uploads = []; showFiles(); }
     threadId = id;
     const { thread, messages } = await post("get_thread", { threadId: id });
@@ -899,6 +902,7 @@
     // Runs before the stop request is sent, so only the page's earlier requests are cancelled.
     if (halted && s.local) for (const c of [...inflight]) c.abort();
     $("cSend").disabled = halted;
+    $("projectStart").disabled = halted || busy;
     $("cRetry").disabled = halted;
     $("cDiscuss").disabled = halted;
     for (const b of $("aList").querySelectorAll(".btn:not(.reject)")) b.disabled = halted;
