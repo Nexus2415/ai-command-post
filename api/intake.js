@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { createSupabaseStore, workspaceConfigured, isId } from "./_lib/workspace-store.js";
+import { workspaceMarker } from "./_lib/workspace-work.js";
 import { hasSitePassword, isSameOrigin } from "./_lib/site-auth.js";
 import { MAX_GOAL_IMAGES, MAX_IMAGE_BASE64, readGoalImages, uploadGoalImages } from "./_lib/goal-images.js";
 
@@ -141,6 +143,17 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
     return error(503, "Commands and goals are paused: no AI lead is authorized for new work. Nothing was filed. Questions still work.");
   }
   const id = issueIdFor(idempotencyKey);
+  // A workspace link is a display association only; the Linear team/project and lead remain server-fixed.
+  let link = "";
+  if (Object.hasOwn(body, "workspaceProjectId")) {
+    if (intent !== "objective" || !isId(body.workspaceProjectId)) return error(400, "Invalid workspace objective.");
+    if (!workspaceConfigured(env)) return error(503, "Workspace connection is unavailable.");
+    try {
+      const project = await createSupabaseStore(env,f).getProject(body.workspaceProjectId.toLowerCase());
+      if (!project || project.id !== body.workspaceProjectId.toLowerCase()) return error(404, "Workspace project not found.");
+      link = workspaceMarker(env.ACP_SITE_PASSWORD,id,project.id) + "\n";
+    } catch { return error(502, "Workspace project could not be verified; nothing was filed."); }
+  }
   // Pictures go to Linear's private storage first, so the goal is filed with its links or not at all.
   let imageLinks = [];
   try {
@@ -150,7 +163,7 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
   }
   const { title, description } = buildIssue(intent, text.trim(), lead, now().toISOString(), imageLinks);
   try {
-    const created = await gql(env, f, CREATE, { input: { id, teamId: TEAM_ID, projectId: PROJECT_ID, title, description, priority: 0 } });
+    const created = await gql(env, f, CREATE, { input: { id, teamId: TEAM_ID, projectId: PROJECT_ID, title, description: link + description, priority: 0 } });
     const issue = created.data?.issueCreate?.issue;
     if (created.ok && created.data.issueCreate.success && issue) {
       return { status: 201, body: { intent, duplicate: false, identifier: issue.identifier, url: issue.url } };
