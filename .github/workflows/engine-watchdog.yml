@@ -1,0 +1,76 @@
+# Watchdog (ARN-239): when an engine run dies (fails or hits its time limit), start one fresh run after the claim lease,
+# so a crash at night doesn't leave the work waiting hours for GitHub's slow schedule. No model call, $0: it reads the
+# run history from GitHub and src/watchdog.ts decides. Every limit lives in that file; the restarted run is an ordinary
+# engine run (ACP_ACTIVE, the budget, every cap and Stop everything still apply).
+name: Engine watchdog
+on:
+  workflow_run:
+    workflows: ["Engine tick"]
+    types: [completed]
+permissions:
+  contents: read
+  # Only to read the engine's run history and start one engine run. It can't change code or settings.
+  actions: write
+concurrency:
+  group: acp-engine-watchdog
+  cancel-in-progress: false
+jobs:
+  watch:
+    # A successful or skipped run needs nothing: no job starts.
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.conclusion != 'skipped' && vars.ACP_ACTIVE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # Run the decision from the default branch, never from a pull request.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Read the engine's run history
+        id: facts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          minutes=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" --jq '[.jobs[] | select(.started_at != null and .completed_at != null) | (((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) / 60)] | max // 0')
+          since=$(date -u -d '6 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          failures=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/engine.yml/runs?per_page=100&created=>=$since" --jq '[.workflow_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")] | length')
+          echo "minutes=$minutes" >> "$GITHUB_OUTPUT"
+          echo "failures=$failures" >> "$GITHUB_OUTPUT"
+      - name: Decide
+        id: decide
+        run: node src/watchdog.ts
+        env:
+          ACP_ACTIVE: ${{ vars.ACP_ACTIVE }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_MINUTES: ${{ steps.facts.outputs.minutes }}
+          BUSY_RUNS: "0"
+          RECENT_FAILURES: ${{ steps.facts.outputs.failures }}
+      # Past the 30-minute claim lease (src/claims.ts LEASE_MS), crash recovery may take the dead run's task back.
+      - name: Wait out the claim lease
+        if: steps.decide.outputs.restart == 'true'
+        run: sleep 1860
+      # Checked again after the wait: a scheduled or chained run may have started meanwhile and will pick the work up.
+      - name: Check again and start one engine run
+        if: steps.decide.outputs.restart == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACP_ACTIVE: ${{ vars.ACP_ACTIVE }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_MINUTES: ${{ steps.facts.outputs.minutes }}
+          RECENT_FAILURES: ${{ steps.facts.outputs.failures }}
+        run: |
+          set -euo pipefail
+          busy=0
+          for s in queued in_progress waiting pending requested; do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/engine.yml/runs?status=$s&per_page=1" --jq '.total_count')
+            busy=$((busy + n))
+          done
+          BUSY_RUNS="$busy" GITHUB_OUTPUT=/tmp/again node src/watchdog.ts
+          if grep -q '^restart=true$' /tmp/again; then
+            gh workflow run engine.yml --repo "$GITHUB_REPOSITORY" --ref "${{ github.event.repository.default_branch }}"
+            echo "Started one engine run." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
