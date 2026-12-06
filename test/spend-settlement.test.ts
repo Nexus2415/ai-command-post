@@ -105,6 +105,25 @@ test("the engine status shows reported cost and where the cap is set", () => {
   assert.equal(parseStatus(text)?.budget.settleActual, false);
 });
 
+test("on: calls recorded while it was off count at their reported cost from the next run; unreported and other-model calls don't", () => {
+  const off = budget(false);
+  const a = reserve(off);
+  off.settle(a.id!, usage());
+  const b = reserve(off);
+  off.settle(b.id!, usage({ reportedModel: "claude-opus-5-5" }));
+  reserve(off);
+  const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
+  assert.equal(r6(off.spentUsd()), 0.3);
+  const remote = off.snapshot();
+  // Still off: nothing changes.
+  assert.equal(r6(new Budget({ capUsd: 50, path: null, now: NOW, remote: structuredClone(remote) }).spentUsd()), 0.3);
+  // On: the reported call drops to $0.03; the other-model and unreported calls keep $0.10 each.
+  const on = new Budget({ capUsd: 50, path: null, now: NOW, remote: structuredClone(remote), settleActual: true });
+  assert.equal(r6(on.spentUsd()), 0.23);
+  assert.equal(r6(on.memberSpentUsd("engineer")), 0.23);
+  assert.equal(on.capUsd, 50);
+});
+
 test("the engine workflow passes the owner's real-cost setting to the engine, off by default (ARN-206)", async () => {
   const { readFileSync } = await import("node:fs");
   const yml = readFileSync(new URL("../.github/workflows/engine.yml", import.meta.url), "utf8");
