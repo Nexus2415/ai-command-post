@@ -242,6 +242,23 @@ const ACTIONS = Object.freeze({
   async list_projects(store) {
     return { projects: await store.listProjects() };
   },
+  async list_archived_projects(store) {
+    return { projects: await store.listArchivedProjects() };
+  },
+  // Site authentication and same-origin checks run before this action. No AI tool exposes it.
+  async project_lifecycle(store, args) {
+    if (!isId(args.projectId) || !isId(args.version) || typeof args.archive !== "boolean" || args.confirmed !== true)
+      return error(400, "Choose a project and confirm the exact archive or restore action.");
+    const receipt = await store.projectLifecycle(args.projectId, args.version, args.archive);
+    if (receipt?.status === "not_found") return error(404, "Unknown project.");
+    if (receipt?.status === "not_empty") return error(409, "This project contains conversations, notes, connectors or agents. Archiving nonempty projects is not available yet.");
+    if (receipt?.status === "stale" || receipt?.status === "wrong_state") return error(409, "Project changed. Refresh the project list and try again.");
+    const p = receipt?.project;
+    if (receipt?.status !== "ok" || p?.id !== args.projectId || !isId(p.lifecycle_version) ||
+      p.lifecycle_version === args.version || (args.archive ? typeof p.archived_at !== "string" || !Number.isFinite(Date.parse(p.archived_at)) : p.archived_at !== null))
+      return error(502, "Project change could not be verified. Refresh before retrying.");
+    return { project:p };
+  },
   async create_project(store, args) {
     const name = text(args.name, 120);
     if (!name) return error(400, "A project name of 1 to 120 characters is required.");

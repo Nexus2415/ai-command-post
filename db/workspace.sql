@@ -221,3 +221,64 @@ create table if not exists acp_memory (
 create index if not exists acp_memory_recent_idx on acp_memory (created_at desc) where not retired;
 alter table acp_memory enable row level security;
 revoke all on acp_memory from anon, authenticated;
+
+-- ARN-260: reversible empty-project archive. Nonempty projects require a later durable
+-- execution-drain design; do not cascade-delete conversations, spending or approval receipts.
+alter table public.ws_projects add column if not exists archived_at timestamptz;
+alter table public.ws_projects add column if not exists lifecycle_version uuid not null default gen_random_uuid();
+
+-- Serialize each new project-scoped child with archive/restore. The row lock prevents
+-- a create request that passed an earlier API check from attaching to an archived project.
+create or replace function public.ws_require_active_project() returns trigger
+language plpgsql security invoker set search_path=pg_catalog as $$
+begin
+  if new.project_id is null then return new; end if;
+  perform 1 from public.ws_projects
+    where id=new.project_id and archived_at is null for share;
+  if not found then raise exception 'Project is archived or unavailable' using errcode='23514'; end if;
+  return new;
+end $$;
+revoke all on function public.ws_require_active_project() from public,anon,authenticated;
+grant execute on function public.ws_require_active_project() to service_role;
+
+drop trigger if exists ws_active_project_thread on public.ws_threads;
+create trigger ws_active_project_thread before insert or update of project_id on public.ws_threads
+for each row execute function public.ws_require_active_project();
+drop trigger if exists ws_active_project_note on public.ws_notes;
+create trigger ws_active_project_note before insert or update of project_id on public.ws_notes
+for each row execute function public.ws_require_active_project();
+drop trigger if exists ws_active_project_agent on public.ws_agents;
+create trigger ws_active_project_agent before insert or update of project_id on public.ws_agents
+for each row execute function public.ws_require_active_project();
+drop trigger if exists ws_active_project_connector on public.ws_connectors;
+create trigger ws_active_project_connector before insert or update of project_id on public.ws_connectors
+for each row execute function public.ws_require_active_project();
+
+-- Compare-and-swap prevents stale actions, including an archive/restore/archive ABA race.
+-- Refuse any project holding threads, memory, connectors or scheduled agents, including disabled agents.
+create or replace function public.ws_project_lifecycle(p_id uuid,p_version uuid,p_archive boolean)
+returns table (status text, project jsonb)
+language plpgsql security invoker set search_path=pg_catalog as $$
+declare p public.ws_projects%rowtype;
+begin
+  if p_id is null or p_version is null or p_archive is null then
+    return query select 'invalid'::text,null::jsonb; return;
+  end if;
+  select * into p from public.ws_projects where id=p_id for update;
+  if not found then return query select 'not_found'::text,null::jsonb; return; end if;
+  if p.lifecycle_version<>p_version then return query select 'stale'::text,null::jsonb; return; end if;
+  if (p.archived_at is not null)=p_archive then
+    return query select 'wrong_state'::text,null::jsonb; return;
+  end if;
+  if p_archive and (
+    exists(select 1 from public.ws_threads where project_id=p_id) or
+    exists(select 1 from public.ws_notes where project_id=p_id) or
+    exists(select 1 from public.ws_agents where project_id=p_id) or
+    exists(select 1 from public.ws_connectors where project_id=p_id)
+  ) then return query select 'not_empty'::text,null::jsonb; return; end if;
+  update public.ws_projects set archived_at=case when p_archive then clock_timestamp() else null end,
+    lifecycle_version=gen_random_uuid() where id=p_id returning * into p;
+  return query select 'ok'::text,to_jsonb(p);
+end $$;
+revoke all on function public.ws_project_lifecycle(uuid,uuid,boolean) from public,anon,authenticated;
+grant execute on function public.ws_project_lifecycle(uuid,uuid,boolean) to service_role;
