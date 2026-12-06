@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createSupabaseStore, workspaceConfigured, isId } from "./_lib/workspace-store.js";
-import { workspaceMarker } from "./_lib/workspace-work.js";
+import { workspaceMarker, workspaceLinkKeys } from "./_lib/workspace-work.js";
 import { hasSitePassword, isSameOrigin } from "./_lib/site-auth.js";
 import { MAX_GOAL_IMAGES, MAX_IMAGE_BASE64, readGoalImages, uploadGoalImages } from "./_lib/goal-images.js";
 
@@ -148,13 +148,15 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
   if (Object.hasOwn(body, "workspaceProjectId")) {
     if (intent !== "objective" || !isId(body.workspaceProjectId)) return error(400, "Invalid workspace objective.");
     if (!workspaceConfigured(env)) return error(503, "Workspace connection is unavailable.");
+    const key=workspaceLinkKeys(env).current;
+    if(!key)return error(503,"Project work signing is unavailable; nothing was filed.");
     try {
       const store = createSupabaseStore(env,f);
       const project = await store.getProject(body.workspaceProjectId.toLowerCase());
       if (!project || project.id !== body.workspaceProjectId.toLowerCase()) return error(404, "Workspace project not found.");
       const control = await store.getControl();
       if (control?.stopped !== false) return error(409, "Work is stopped or its control state is unknown. Nothing was filed.");
-      link = workspaceMarker(env.ACP_SITE_PASSWORD,id,project.id) + "\n";
+      link = workspaceMarker(key,id,project.id) + "\n";
     } catch { return error(502, "Workspace project could not be verified; nothing was filed."); }
   }
   // Pictures go to Linear's private storage first, so the goal is filed with its links or not at all.
