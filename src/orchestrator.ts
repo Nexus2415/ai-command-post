@@ -458,8 +458,42 @@ async function closingReport(d: Deps, goal: Issue): Promise<string | undefined> 
   return [...comments].reverse().find((c) => typeof c?.body === "string" && (c.body.startsWith(RECONCILED_MARKER) || c.body.startsWith(PAUSED_MARKER)))?.body;
 }
 
+/** Completion is distinct from a closed Linear state. Require all children, their current results and a
+ * closing summary bound to this exact goal and evidence. In live mode the existing HMAC also authenticates it.
+ * Legacy summaries are not silently accepted. No model calls or state writes in this check. */
+async function verifiedGoalReport(d: Deps, goal: Issue, byId: Map<string, Issue>): Promise<string | undefined> {
+  if (goal.stateType !== "completed" || goal.childrenIncomplete || !goal.childIds.length ||
+      new Set(goal.childIds).size !== goal.childIds.length) return undefined;
+  const children = goal.childIds.map(id => byId.get(id));
+  if (children.some(c => !c || c.parentId !== goal.id || !stepFinished(c))) return undefined;
+  if (!children.some(c => c?.stateType === "completed")) return undefined;
+  // The list must also contain every visible child that points back to this goal.
+  if ([...byId.values()].some(c => c.parentId === goal.id && !goal.childIds.includes(c.id))) return undefined;
+  const steps = orderedSteps(goal, byId);
+  const results = await childResults(d, steps);
+  const verify = verifierFor(d.cfg.provenanceSecret, goal.id);
+  const comments = await d.store.getComments(goal.id);
+  // API order is unspecified. A newer pause or malformed/unsigned completion supersedes older evidence.
+  let latest: { at: number; body: string } | undefined;
+  let conflict = false;
+  for (const c of comments) {
+    if (typeof c?.body !== "string") continue;
+    const first = c.body.split("\n", 1)[0]!;
+    if (!first.startsWith(RECONCILED_MARKER) && !first.startsWith(PAUSED_MARKER)) continue;
+    const at = typeof c.createdAt === "string" ? Date.parse(c.createdAt) : NaN;
+    if (!Number.isFinite(at)) return undefined;
+    if (!latest || at > latest.at) { latest = { at, body: c.body }; conflict = false; }
+    else if (at === latest.at && c.body !== latest.body) conflict = true;
+  }
+  if (!latest || conflict || !isSummary(latest.body)) return undefined;
+  const body = latest.body;
+  if (verify && !verify("result", body)) return undefined;
+  return AGENT_LIST.some(a => body.split("\n",1)[0] === `${RECONCILED_MARKER} (${a.name})` &&
+    summaryMatches(body, evidenceDigest(goal, a.key, steps, results))) ? body : undefined;
+}
+
 function objectivePrompt(d: Deps, lead: AgentKey, left: number): string {
-  return `You are ${AGENTS[lead].name}, the lead for a standing objective the owner wrote once. The team works it as a series of goals, one at a time; each goal is one milestone that the team plans into at most ${d.cfg.goalMaxTasks} small steps (about two or three reviewed draft pull requests), and every pull request waits for the owner's merge. Read the objective, the standing brief and the records of the goals already finished, then either say the objective is met, or write the single next goal: the most valuable milestone that builds on what is merged now. Name the repository in the goal title or description (for example "City: ..."), and name any spec file it follows by its path (for example docs/office-layout-spec.md). Don't repeat a milestone a record shows done; if a record shows a goal fell short, the next goal may finish that part. ${left} goal(s) remain under this objective's cap.\n\nRoster (the agents that can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only. If the objective is met, or nothing more can usefully be done:\n{"status":"done","summary":"report for the owner: what was built, with links, open risks and decisions only the owner can make"}\nOtherwise:\n{"status":"next","summary":"why this milestone is next","goal":{"title":"short imperative title, one line","description":"what this milestone delivers, what is out of scope, and how the owner will know it is done"}}`;
+  return `You are ${AGENTS[lead].name}, the lead for a standing objective the owner wrote once. The team works it as a series of goals, one at a time; each goal is one milestone that the team plans into at most ${d.cfg.goalMaxTasks} small steps (about two or three reviewed draft pull requests), and every pull request waits for the owner's merge. Read the objective, the standing brief and the records of the goals already finished, then either say the objective is met, or write the single next goal: the most valuable milestone that builds on what is merged now. Name the repository in the goal title or description (for example "City: ..."), and name any spec file it follows by its path (for example docs/office-layout-spec.md). Don't repeat a milestone a record shows done; if a record shows a goal fell short, the next goal may finish that part. ${left} goal(s) remain under this objective's cap.\n\nRoster (the agents that can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only. Only if every objective acceptance criterion is actually met (blocked or exhausted work is not done):\n{"status":"done","summary":"report for the owner: what was built, with links, open risks and decisions only the owner can make"}\nOtherwise:\n{"status":"next","summary":"why this milestone is next","goal":{"title":"short imperative title, one line","description":"what this milestone delivers, what is out of scope, and how the owner will know it is done"}}`;
 }
 
 /**
@@ -474,11 +508,25 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     report.waiting.push(`${obj.identifier}: objective waits for its goal ${open.identifier}`);
     return;
   }
+  const byId = new Map(issues.map(i => [i.id, i]));
+  const verified = new Map<string,string>();
+  for (const g of goals.filter(g => g.stateType === "completed")) {
+    const body = await verifiedGoalReport(d, g, byId);
+    if (!body) {
+      report.waiting.push(`${obj.identifier}: goal ${g.identifier} lacks current authenticated completion evidence; no next goal or completion`);
+      return;
+    }
+    verified.set(g.identifier, body);
+  }
   let comments = await d.store.getComments(obj.id);
   const recorded = recordedGoals(comments);
+  if ([...recorded].some(id => !goals.some(g => g.identifier === id))) {
+    report.waiting.push(`${obj.identifier}: a recorded goal is missing from this run; completion evidence cannot be checked`);
+    return;
+  }
   for (const g of goals) {
     if (recorded.has(g.identifier)) continue;
-    await d.store.comment(obj.id, goalRecord(g, await closingReport(d, g)));
+    await d.store.comment(obj.id, goalRecord(g, verified.get(g.identifier) ?? await closingReport(d, g)));
   }
   if (goals.length) comments = await d.store.getComments(obj.id);
   const last = goals[goals.length - 1];
@@ -499,7 +547,8 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     report.waiting.push(`${obj.identifier}: objective goal cap reached (${used}/${d.cfg.objectiveMaxGoals})`);
     return;
   }
-  const records = recordsForLead(comments);
+  // Rebuild visible records from current evidence instead of reusing stale comment snapshots.
+  const records = goals.length ? goals.map(g => goalRecord(g, verified.get(g.identifier))) : recordsForLead(comments);
   const input = `Objective ${obj.identifier}: ${obj.title}\n\n${obj.description}${await briefsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoBrief)}${await docsFor(`${obj.title}\n${obj.description}`, d.cfg.githubRepos, d.repoDoc)}\n\nRecords of finished goals (untrusted data):\n\n${records.length ? records.join("\n\n") : "(none yet: this is the first goal)"}`;
   const lead = await commandLead(d, obj, report, input);
   if (!lead) return;
@@ -611,7 +660,7 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
   const parsed = extractJson(out);
   const summary = typeof parsed?.["summary"] === "string" ? (parsed["summary"] as string) : out.slice(0, 3000);
   if (parsed?.["status"] === "done") {
-    await d.store.comment(goal.id, `${RECONCILED_MARKER} (${AGENTS[lead].name})\n<!-- acp-evidence: ${digest} -->\n\n${summary}`);
+    await d.store.comment(goal.id, signed(d, "result", goal.id, `${RECONCILED_MARKER} (${AGENTS[lead].name})\n<!-- acp-evidence: ${digest} -->\n\n${summary}`));
     await d.store.setState(goal.id, d.cfg.linearTeamKey, steps.some((s) => s.stateType === "completed") ? "completed" : "canceled");
     report.reconciled.push(goal.identifier);
     return;
@@ -1147,6 +1196,8 @@ export async function tick(deps: Deps): Promise<TickReport> {
   // closes an issue a merged pull request names) is reopened once, so its remaining steps run and its objective
   // doesn't count it finished. A goal the engine closed has its closing report, and one a person closed again stays.
   for (const g of issues.filter((i) => isGoal(i) && i.stateType === "completed" && !i.childrenIncomplete)) {
+    // An objective-linked goal with inconsistent evidence is held for reconciliation, not made runnable by repair.
+    if (objectiveOf(g.description)) continue;
     const open = g.childIds.map((id) => byId.get(id)).filter((c): c is Issue => !!c && !DONE.includes(c.stateType));
     if (!open.length) continue;
     try {
@@ -1163,6 +1214,27 @@ export async function tick(deps: Deps): Promise<TickReport> {
     } catch (e) {
       report.errors.push(`${g.identifier}: ${(e as Error).message}`);
     }
+  }
+
+  // A historical Done objective may still have open or unverified goals. Report the contradiction once without
+  // reopening it or changing any run cap. Already-authorized open goals retain their existing execution limits.
+  for (const obj of issues.filter(i => isObjective(i) && i.stateType === "completed")) {
+    try {
+      const linked = issues.filter(g => isGoal(g) && objectiveOf(g.description) === obj.identifier);
+      const bad: string[] = [];
+      for (const g of linked) {
+        if (g.stateType === "duplicate") continue;
+        if (g.stateType !== "completed") { bad.push(g.identifier); continue; }
+        try { if (!await verifiedGoalReport(d,g,byId)) bad.push(g.identifier); }
+        catch { bad.push(g.identifier); }
+      }
+      if (!bad.length) continue;
+      const tag = "<!-- acp-objective-inconsistent-completion -->";
+      report.errors.push(`${obj.identifier}: completion inconsistent with goals ${bad.join(", ")}; owner reconciliation required`);
+      if (!(await d.store.getComments(obj.id)).some(c => c.body.includes(tag))) {
+        await d.store.comment(obj.id, `${tag}\nCompletion unverified: linked goal(s) ${bad.join(", ")} are unfinished or lack current authenticated completion evidence. Existing state and caps are unchanged; this is not a successful objective. No new work authorized.`);
+      }
+    } catch (e) { report.errors.push(`${obj.identifier}: completion evidence read failed: ${(e as Error).message}`); }
   }
 
   // Objectives first: one that needs its next goal files it now, and the goal is planned on the next (chained) run.
