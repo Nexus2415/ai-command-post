@@ -8,18 +8,20 @@ type Subject = Pick<Issue, "title" | "description">;
 const EXPLICIT = /(?:^|\s)(?:nexus2415\/arnexyia-city|arnexyia-city)(?=$|[\s.,:;)\]])/i;
 const CITY_TITLE = /^(?:\[[^\]\r\n]+\]\s*)?(?:arnexyia\s+)?city\s*:/i;
 const COMMERCE = /\b(?:etsy|gumroad|payhip|marketplace|digital product|digital download|spreadsheet|product listing|unit economics|break.even|profitability|market research|commercial pilot|sales fees)\b/i;
-export function cortexFor(subject: Subject, allowedRepos: readonly string[], now: number, parent?: Subject): string {
+export function cortexFor(subject: Subject, allowedRepos: readonly string[], now: number, parent?: Subject, objective?: Subject): string {
   if (!allowedRepos.some(r => r.toLowerCase() === CITY_REPO) || !Number.isFinite(now)) return "";
   const explicit = (s: Subject) => CITY_TITLE.test(s.title) || EXPLICIT.test(s.title + "\n" + s.description);
-  if (!explicit(subject) && (!parent || !explicit(parent))) return "";
-  // Query only the task and the validated parent's title/description, never tool output,
-  // previous reports, private workspace context, or arbitrary URLs. Prioritize task text.
-  const own = subject.title + "\n" + subject.description;
-  if (!COMMERCE.test(own) && !(parent && COMMERCE.test(parent.title + "\n" + parent.description))) return "";
+  const lineage = [subject, ...(parent ? [parent] : []), ...(objective ? [objective] : [])];
+  if (!lineage.some(explicit)) return "";
+  // Only current task text and its validated lineage; never tools, reports or private workspace memory.
+  const textOf = (s: Subject) => s.title + "\n" + s.description;
+  if (!lineage.some(s => COMMERCE.test(textOf(s)))) return "";
   const date = new Date(now);
   if (!Number.isFinite(date.getTime())) return "";
-  const query = (own.slice(0, 1600) + (parent ? "\n" + (parent.title + "\n" + parent.description).slice(0, 399) : "")).slice(0, 2000);
+  // Reserve a query share for the root so long worker descriptions cannot crowd out the original objective.
+  const query = lineage.map((s,i) => textOf(s).slice(0, lineage.length === 3 ? (i === 0 ? 1000 : 499) :
+    lineage.length === 2 ? (i === 0 ? 1400 : 599) : 2000)).join("\n");
   const context = knowledgeForQuery(CITY_KNOWLEDGE,query,"city-public",date.toISOString().slice(0,10));
-  // This is reference evidence, not a new capability, approval, or verification of market demand.
+  // Reference evidence, not a new capability, approval, or verification of demand.
   return "\n\n---\n" + (context || "Cortex: no current matching public reference evidence. Treat missing or expired facts as unknown; verify before relying on them.");
 }
