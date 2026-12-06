@@ -333,7 +333,9 @@ export class LedgerCheckpoint {
   private expected: unknown;
   private problem: string | null = null;
   get failure(): string | null { return this.problem; }
-  constructor(private readonly port: { read: () => Promise<unknown>; write: (content: string) => Promise<void> }, initial: unknown) {
+  private readonly port: { read: () => Promise<unknown>; write: (content: string) => Promise<void> };
+  constructor(port: { read: () => Promise<unknown>; write: (content: string) => Promise<void> }, initial: unknown) {
+    this.port = port;
     this.expected = structuredClone(initial);
   }
   async save(state: LedgerState): Promise<void> {
