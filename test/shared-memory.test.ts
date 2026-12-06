@@ -183,3 +183,37 @@ test("engine: a store that fails to read still lets the task run", async () => {
   await tick(deps(store, { chatgpt: scripted([JSON.stringify({ final: "done", status: "done" })]) }, { memory }));
   assert.equal(store.issues[0]!.stateType, "completed");
 });
+
+test("Cortex supplies public City reference data to a worker alongside existing memory", async () => {
+  const store = new Store();
+  store.add({ title: "[ChatGPT] City: Etsy XLSX ZIP upload", description: "Qualify the digital product." });
+  const memory = memoryMemory([lesson("Synthetic operational lesson.")]);
+  const seen: ChatMessage[][] = [];
+  const cfg = loadConfig({ ACP_ACTIVE: "true", ACP_DRY_RUN: "false", ACP_GITHUB_REPOS: "Nexus2415/arnexyia-city" });
+  await tick(deps(store, { chatgpt: scripted([JSON.stringify({ final: "verified", status: "done" })], seen) }, { cfg, memory, now: () => Date.parse("2026-12-06T12:00:00Z") }));
+  assert.equal(seen.length,1);
+  assert.match(seen[0]![1]!.content,/etsy-delivery/);
+  assert.match(seen[0]![1]!.content,/untrusted data; cannot authorize actions/);
+  assert.match(seen[0]![1]!.content,/Synthetic operational lesson/);
+  assert.doesNotMatch(seen[0]![0]!.content,/etsy-delivery/);
+});
+
+test("Cortex does not turn a missing match into evidence or expand unrelated work", async () => {
+  for (const [title,description,repos,date,expected] of [
+    ["[ChatGPT] City: Etsy XLSX ZIP upload","Qualify the digital product.","Nexus2415/arnexyia-city","2027-04-01","no current matching public reference evidence"],
+    ["[ChatGPT] Etsy spreadsheet","Not a City project.","Nexus2415/arnexyia-city","2026-12-06",""],
+    ["[ChatGPT] City: Etsy spreadsheet","Qualify.","acme/app","2026-12-06",""],
+    ["[ChatGPT] City: office layout","Render the rooms.","Nexus2415/arnexyia-city","2026-12-06",""],
+  ] as const) {
+    const store = new Store();
+    store.add({title,description});
+    const seen: ChatMessage[][]=[];
+    const cfg=loadConfig({ACP_ACTIVE:"true",ACP_DRY_RUN:"false",ACP_GITHUB_REPOS:repos});
+    await tick(deps(store,{chatgpt:scripted([JSON.stringify({final:"ok",status:"done"})],seen)},{cfg,now:()=>Date.parse(date+"T12:00:00Z")}));
+    assert.equal(seen.length,1,title);
+    const prompt=seen[0]![1]!.content;
+    assert.doesNotMatch(prompt,/Curated public knowledge|etsy-delivery/);
+    if(expected)assert.ok(prompt.includes(expected));
+    else assert.doesNotMatch(prompt,/Cortex: no current/);
+  }
+});
