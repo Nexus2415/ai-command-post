@@ -161,8 +161,8 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
   const now = () => new Date(clock++).toISOString();
   const byNewest = (k) => (a, b) => (a[k] < b[k] ? 1 : -1);
   return {
-    listProjects: async () => projects.filter(p=>!p.archived_at).sort(byNewest("created_at")),
-    listArchivedProjects: async () => projects.filter(p=>p.archived_at).sort(byNewest("archived_at")),
+    listProjects: async () => projects.filter(p=>!p.archived_at).sort(byNewest("created_at")).map(p=>({...p})),
+    listArchivedProjects: async () => projects.filter(p=>p.archived_at).sort(byNewest("archived_at")).map(p=>({...p})),
     projectLifecycle: async (id,version,archive) => {
       const p=projects.find(x=>x.id===id);
       if(!p) return {status:"not_found",project:null};
@@ -175,7 +175,7 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
     createProject: async (name) => {
       const p = { id: randomUUID(), name, created_at: now(), archived_at:null, lifecycle_version:randomUUID() };
       projects.push(p);
-      return p;
+      return {...p};
     },
     listThreads: async (projectId) => threads.filter((t) => t.project_id === projectId).sort(byNewest("updated_at")),
     getThread: async (id) => threads.find((t) => t.id === id) ?? null,
