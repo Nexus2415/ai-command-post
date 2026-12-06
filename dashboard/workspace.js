@@ -187,7 +187,7 @@
 
   function closeThread() {
     stopSpeaking();
-    $("cH").textContent = "No thread open";
+    $("cH").textContent = "Chat";
     $("cModel").hidden = true;
     $("cPrivacy").hidden = true;
     $("cForm").hidden = true;
