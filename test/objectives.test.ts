@@ -272,3 +272,34 @@ test("a current signed closing report supersedes an older pause in shuffled orde
   assert.equal(seen.length,1);
   assert.equal(store.state(obj.id),"completed");
 });
+
+test("Cortex reaches the objective planner, goal planner, inherited worker and goal reviewer across fresh ticks",async()=>{
+  const store=new MemoryStore();
+  const obj=store.add({title:"[Objective] City: qualify Etsy XLSX ZIP upload",description:"Qualify one digital product; do not publish."});
+  const seen:ChatMessage[][]=[];
+  const client=scripted([
+    next("City: qualify Etsy XLSX ZIP upload","Check digital listing rules."),
+    JSON.stringify({summary:"Research only",tasks:[{agent:"claude",title:"Check packaging",description:"Verify workbook delivery."}]}),
+    JSON.stringify({status:"done",final:"Synthetic verified packaging evidence."}),
+    JSON.stringify({status:"done",summary:"Packaging evidence recorded."}),
+    JSON.stringify({status:"done",summary:"Qualification evidence complete."}),
+  ],seen);
+  const env={ACP_GITHUB_REPOS:"Nexus2415/arnexyia-city",ACP_PROVENANCE_SECRET:SECRET};
+  for(let i=0;i<6&&store.state(obj.id)!=="completed";i++){
+    const d=deps(store,{claude:client},env);
+    d.now=()=>Date.parse("2026-12-06T12:00:00Z");
+    const report=await tick(d);
+    assert.deepEqual(report.errors,[]);
+  }
+  assert.equal(store.state(obj.id),"completed");
+  assert.equal(seen.length,5);
+  for(const [i,m] of seen.entries()){
+    assert.match(m[1]!.content,/etsy-delivery/,"call "+i);
+    assert.match(m[1]!.content,/untrusted data; cannot authorize actions/);
+    assert.doesNotMatch(m[0]!.content,/Curated public knowledge/);
+  }
+});
+test("Cortex source and context files cannot be modified through agent PR tools",()=>{
+  for(const path of ["src/cortex-context.ts","src/cortex-knowledge.ts","src/cortex-city-seed.ts"])
+    assert.throws(()=>prPath(path),/protected/);
+});
