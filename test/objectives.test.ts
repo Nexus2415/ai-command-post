@@ -239,3 +239,36 @@ test("an already completed objective with a run-capped open goal reports inconsi
   assert.ok(first.errors.some(x=>x.includes("completion inconsistent")));
   assert.equal(store.bodies(obj.id).filter(x=>x.includes("acp-objective-inconsistent-completion")).length,1);
 });
+
+test("latest closing event wins regardless of API order; pauses and ambiguous times fail closed", async () => {
+  for (const fault of ["newer-unsigned", "newer-pause", "tied", "bad-time"]) {
+    const store = new MemoryStore();
+    const obj = store.add({...OBJ,stateType:"started"});
+    const goal = store.add({title:"[Goal] floorplan",description:goalDescription(obj,"Floorplan."),stateType:"completed"});
+    const {report} = await completedEvidence(store,goal,"Done.",SECRET);
+    const previous = store.comments.get(goal.id)![0]!;
+    await store.comment(goal.id, fault === "newer-unsigned" ? report : "## Goal paused (run cap)");
+    const newer = store.comments.get(goal.id)![1]!;
+    if (fault === "tied") newer.createdAt = previous.createdAt;
+    if (fault === "bad-time") newer.createdAt = "unreadable";
+    store.comments.get(goal.id)!.reverse();
+    const seen: ChatMessage[][] = [];
+    await tick(deps(store,{claude:scripted([],seen)},{ACP_PROVENANCE_SECRET:SECRET}));
+    assert.equal(seen.length,0,fault);
+    assert.equal(store.state(obj.id),"started",fault);
+    assert.equal(store.goals().length,1,fault);
+  }
+});
+
+test("a current signed closing report supersedes an older pause in shuffled order", async () => {
+  const store = new MemoryStore();
+  const obj = store.add({...OBJ,stateType:"started"});
+  const goal = store.add({title:"[Goal] floorplan",description:goalDescription(obj,"Floorplan."),stateType:"completed"});
+  await store.comment(goal.id,"## Goal paused (run cap)");
+  await completedEvidence(store,goal,"Verified.",SECRET);
+  store.comments.get(goal.id)!.reverse();
+  const seen: ChatMessage[][] = [];
+  await tick(deps(store,{claude:scripted([JSON.stringify({status:"done",summary:"Met."})],seen)},{ACP_PROVENANCE_SECRET:SECRET}));
+  assert.equal(seen.length,1);
+  assert.equal(store.state(obj.id),"completed");
+});
