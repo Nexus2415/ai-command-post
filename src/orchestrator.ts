@@ -473,14 +473,23 @@ async function verifiedGoalReport(d: Deps, goal: Issue, byId: Map<string, Issue>
   const results = await childResults(d, steps);
   const verify = verifierFor(d.cfg.provenanceSecret, goal.id);
   const comments = await d.store.getComments(goal.id);
-  for (const c of [...comments].reverse()) {
-    if (!isSummary(c.body)) continue;
-    // The newest summary supersedes older ones, even when it cannot be authenticated.
-    if (verify && !verify("result", c.body)) return undefined;
-    return AGENT_LIST.some(a => c.body.split("\n",1)[0] === `${RECONCILED_MARKER} (${a.name})` &&
-      summaryMatches(c.body, evidenceDigest(goal, a.key, steps, results))) ? c.body : undefined;
+  // API order is unspecified. A newer pause or malformed/unsigned completion supersedes older evidence.
+  let latest: { at: number; body: string } | undefined;
+  let conflict = false;
+  for (const c of comments) {
+    if (typeof c?.body !== "string") continue;
+    const first = c.body.split("\n", 1)[0]!;
+    if (!first.startsWith(RECONCILED_MARKER) && !first.startsWith(PAUSED_MARKER)) continue;
+    const at = typeof c.createdAt === "string" ? Date.parse(c.createdAt) : NaN;
+    if (!Number.isFinite(at)) return undefined;
+    if (!latest || at > latest.at) { latest = { at, body: c.body }; conflict = false; }
+    else if (at === latest.at && c.body !== latest.body) conflict = true;
   }
-  return undefined;
+  if (!latest || conflict || !isSummary(latest.body)) return undefined;
+  const body = latest.body;
+  if (verify && !verify("result", body)) return undefined;
+  return AGENT_LIST.some(a => body.split("\n",1)[0] === `${RECONCILED_MARKER} (${a.name})` &&
+    summaryMatches(body, evidenceDigest(goal, a.key, steps, results))) ? body : undefined;
 }
 
 function objectivePrompt(d: Deps, lead: AgentKey, left: number): string {
