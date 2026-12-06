@@ -72,6 +72,25 @@ export function prTitle(title: string, identifier: string | undefined): string {
   return `${identifier}: ${title}`.slice(0, MAX_TITLE_CHARS);
 }
 
+/**
+ * ARN-256: Linear's GitHub link ties a pull request to every issue its title, body, branch or commits name, and marks
+ * them Done when it merges. A goal step's PR that named its goal ("ARN-236 step 1: ...") closed the whole goal with
+ * two steps still undone, and the objective then counted it finished. So a PR names only its own task: any other
+ * issue of the same team is written with a space ("ARN 236"), which people still read and Linear doesn't link.
+ */
+export function unlinkOthers(text: string, own: string | undefined): string {
+  const m = own ? /^([A-Z][A-Z0-9]{0,9})-\d{1,7}$/.exec(own) : null;
+  if (!m) return text;
+  const re = new RegExp(`(^|[^A-Za-z0-9])(${m[1]})-(\\d{1,7})(?![0-9])`, "gi");
+  return text.replace(re, (all, pre: string, team: string, n: string) => (`${team}-${n}`.toUpperCase() === own!.toUpperCase() ? all : `${pre}${team} ${n}`));
+}
+
+/** A branch that names another issue of the team would link that issue too, so it is refused before anything is written. */
+function ownBranch(branch: string, own: string | undefined): string {
+  if (unlinkOthers(branch, own) !== branch) throw new Error(`"branch" may name only your own task ${own}, not another issue: Linear would link it to this pull request and close it on merge`);
+  return branch;
+}
+
 /** Every http(s) link in a text, trailing punctuation removed. */
 export function urlsIn(text: string): string[] {
   return [...String(text ?? "").matchAll(/https?:\/\/[^\s<>"'()\[\]{}`]+/g)].map((m) => m[0].replace(/[.,;:!?*_]+$/, ""));
@@ -526,12 +545,12 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
   },
   async "github.open_pull_request"(input, env) {
     const repo = str(input, "repo");
-    const title = prTitle(str(input, "title"), env.taskIdentifier);
-    const body = typeof input["body"] === "string" ? input["body"] : "";
+    const title = prTitle(unlinkOthers(str(input, "title"), env.taskIdentifier), env.taskIdentifier);
+    const body = unlinkOthers(typeof input["body"] === "string" ? input["body"] : "", env.taskIdentifier);
     if (title.length > MAX_TITLE_CHARS || /[\r\n]/.test(title)) throw new Error(`"title" must be one line of at most ${MAX_TITLE_CHARS} characters`);
     if (body.length > MAX_BODY_CHARS) throw new Error(`"body" may be at most ${MAX_BODY_CHARS} characters`);
     // Everything is validated before any GitHub call, dry run included (ARN-119).
-    const branch = prBranch(input["branch"]);
+    const branch = ownBranch(prBranch(input["branch"]), env.taskIdentifier);
     const parsed = prFiles(input["files"]);
     const edited = parsed.filter((f) => "edits" in f);
     // Reads only up to here. Edits are applied to the default branch's copy and checked before any write, so a dry
@@ -561,7 +580,7 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
   async "github.update_pull_request"(input, env) {
     const repo = str(input, "repo");
     const branch = prBranch(input["branch"]);
-    const message = str(input, "message");
+    const message = unlinkOthers(str(input, "message"), env.taskIdentifier);
     if (message.length > MAX_TITLE_CHARS || /[\r\n]/.test(message)) throw new Error(`"message" must be one line of at most ${MAX_TITLE_CHARS} characters`);
     const parsed = prFiles(input["files"]);
     if (!env.openedBranches?.has(`${repo}#${branch}`)) {

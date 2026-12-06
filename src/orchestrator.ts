@@ -112,6 +112,7 @@ export interface TickReport {
 const OPEN: Issue["stateType"][] = ["triage", "backlog", "unstarted"];
 /** Closed for reconciliation. Linear teams have a separate "duplicate" state type. */
 const DONE: Issue["stateType"][] = ["completed", "canceled", "duplicate"];
+const GOAL_REOPENED_TAG = "<!-- acp-goal-reopened -->";
 
 /** Owner questions (ARN-56) are read-only: never planned or worked, whatever their labels or assignee. */
 export function isQuestion(i: Issue): boolean {
@@ -1140,6 +1141,28 @@ export async function tick(deps: Deps): Promise<TickReport> {
   }
   for (const cmd of partialCommands) {
     report.errors.push(`${cmd.identifier}: has sub-tasks but was never moved to In Progress, so its plan may be incomplete; it was not planned again and its sub-tasks wait until the owner checks them and moves it to In Progress`);
+  }
+
+  // ARN-256: a goal marked Done by something other than the engine while steps are still open (Linear's GitHub link
+  // closes an issue a merged pull request names) is reopened once, so its remaining steps run and its objective
+  // doesn't count it finished. A goal the engine closed has its closing report, and one a person closed again stays.
+  for (const g of issues.filter((i) => isGoal(i) && i.stateType === "completed" && !i.childrenIncomplete)) {
+    const open = g.childIds.map((id) => byId.get(id)).filter((c): c is Issue => !!c && !DONE.includes(c.stateType));
+    if (!open.length) continue;
+    try {
+      const comments = await d.store.getComments(g.id);
+      if (comments.some((c) => typeof c?.body === "string" && (c.body.startsWith(RECONCILED_MARKER) || c.body.startsWith(PAUSED_MARKER)))) continue;
+      if (comments.some((c) => typeof c?.body === "string" && c.body.includes(GOAL_REOPENED_TAG))) {
+        report.waiting.push(`${g.identifier}: closed again with steps still open after the engine reopened it once; left closed for the owner`);
+        continue;
+      }
+      await d.store.setState(g.id, d.cfg.linearTeamKey, "started");
+      await d.store.comment(g.id, `${GOAL_REOPENED_TAG}\n**Goal reopened by the engine.** It was marked Done without the lead's closing report while ${open.length} step(s) were still open (${open.map((c) => c.identifier).join(", ")}); a merged pull request that names the goal does this. The remaining steps run in order. To end the goal, cancel it. No paid call was made.`);
+      g.stateType = "started";
+      report.worked.push(`${g.identifier} reopened: ${open.length} step(s) still open`);
+    } catch (e) {
+      report.errors.push(`${g.identifier}: ${(e as Error).message}`);
+    }
   }
 
   // Objectives first: one that needs its next goal files it now, and the goal is planned on the next (chained) run.

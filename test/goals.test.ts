@@ -435,3 +435,26 @@ test("ARN-238: lead plans get 8,000 tokens and skip the cache write; workers kee
   assert.deepEqual(r.errors, ["T-1: unusable plan (reply cut off at the output limit)"]);
   assert.ok(cut.bodies(g.id).some((b) => b.includes("The reply was cut off at the 8000-token limit.")));
 });
+
+test("ARN-256: a goal closed early by a merged PR, with steps still open, is reopened once; an engine-closed goal stays", async () => {
+  const store = new MemoryStore();
+  const goal = store.add({ title: "[Goal] City floor", stateType: "completed" });
+  const s1 = store.add({ title: "[ChatGPT] step 1", parentId: goal.id, stateType: "completed" });
+  const s2 = store.add({ title: "[ChatGPT] step 2", parentId: goal.id, stateType: "backlog" });
+  const r = await tick(deps(store, {}));
+  assert.equal(store.state(goal.id), "started");
+  assert.deepEqual(r.worked, ["T-1 reopened: 1 step(s) still open"]);
+  assert.ok(store.bodies(goal.id).some((b) => b.includes("Goal reopened by the engine") && b.includes("T-3")));
+  void s1; void s2;
+
+  await store.setState(goal.id, "ARN", "completed");
+  const again = await tick(deps(store, {}));
+  assert.equal(store.state(goal.id), "completed", "closed again: left for the owner");
+  assert.ok(again.waiting.some((w) => w.includes("left closed for the owner")));
+
+  const done = store.add({ title: "[Goal] Engine closed", stateType: "completed" });
+  store.add({ title: "[ChatGPT] leftover", parentId: done.id, stateType: "backlog" });
+  await store.comment(done.id, `${RECONCILED_MARKER} (Claude)\n\nGoal met.`);
+  await tick(deps(store, {}));
+  assert.equal(store.state(done.id), "completed", "a goal with the lead's closing report is never reopened");
+});

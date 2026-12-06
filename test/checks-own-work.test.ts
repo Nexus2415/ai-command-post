@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decide } from "../src/policy.ts";
 import { AGENTS } from "../src/agents.ts";
-import { CHECK_WAIT_MS, failureExcerpt, MAX_TITLE_CHARS, prTitle, runTool, type ToolEnv } from "../src/tools.ts";
+import { CHECK_WAIT_MS, failureExcerpt, MAX_TITLE_CHARS, prTitle, runTool, unlinkOthers, type ToolEnv } from "../src/tools.ts";
 
 const REPO = "acme/app";
 const SHA = "a".repeat(40);
@@ -179,4 +179,34 @@ test("prTitle leaves a title that already names the task, and caps the length", 
   assert.equal(prTitle("Add tests", undefined), "Add tests");
   assert.equal(prTitle("Add tests", "not an id"), "Add tests");
   assert.equal(prTitle("x".repeat(MAX_TITLE_CHARS), "ARN-201").length, MAX_TITLE_CHARS);
+});
+
+test("ARN-256: a step's pull request names only its own task, so merging it can't close the goal", async () => {
+  const r = rig();
+  r.env.taskIdentifier = "ARN-245";
+  const res = await r.run("github.open_pull_request", { title: "ARN-236 step 2: floorplan page", body: "Step 2 of ARN-236 (goal), after ARN-244. Closes ARN-245.", branch: "acp/arn-245-floor", files: [{ path: "a.md", content: "x" }] });
+  assert.equal(res.ok, true);
+  const pr = r.calls.find((c) => c.method === "POST" && /\/pulls$/.test(c.path));
+  assert.equal(pr?.body.title, "ARN-245: ARN 236 step 2: floorplan page");
+  assert.equal(pr?.body.body, "Step 2 of ARN 236 (goal), after ARN 244. Closes ARN-245.");
+  const commit = r.calls.find((c) => c.method === "PUT" && c.path.includes("/contents/"));
+  assert.doesNotMatch(commit?.body.message ?? "", /ARN-236/);
+  const upd = await r.run("github.update_pull_request", { branch: "acp/arn-245-floor", message: "ARN-245: fix per ARN-236 review", files: [{ path: "a.md", content: "y" }] });
+  assert.equal(upd.ok, true);
+  const last = r.calls.filter((c) => c.method === "PUT" && c.path.includes("/contents/")).at(-1);
+  assert.match(last?.body.message ?? "", /^ARN-245: fix per ARN 236 review/);
+});
+
+test("ARN-256: a branch naming another issue is refused before anything is written", async () => {
+  const r = rig();
+  r.env.taskIdentifier = "ARN-245";
+  const res = await r.run("github.open_pull_request", { title: "x", branch: "acp/arn-236-step-2", files: [{ path: "a.md", content: "x" }] });
+  assert.equal(res.ok, false);
+  assert.match(res.output, /may name only your own task ARN-245/);
+  assert.equal(r.writes().length, 0);
+});
+
+test("ARN-256: unlinkOthers touches only other issues of the task's own team", () => {
+  assert.equal(unlinkOthers("ARN-236, arn-244 and ARN-245; SHA-256, UTF-8, ARN-2450", "ARN-245"), "ARN 236, arn 244 and ARN-245; SHA-256, UTF-8, ARN 2450");
+  assert.equal(unlinkOthers("ARN-236", undefined), "ARN-236", "no task, nothing changed");
 });
