@@ -291,6 +291,7 @@
       if (!document.hidden) refresh();
     });
     sync();
+    return {refresh};
   }
   async function load() {
     let r;
