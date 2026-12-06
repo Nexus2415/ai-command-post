@@ -70,9 +70,35 @@
   }
 
   async function loadProjects() {
-    const { projects } = await post("list_projects");
+    const [{projects},{projects:archived}] = await Promise.all([post("list_projects"),post("list_archived_projects")]);
     renderList($("pList"), projects, "No projects yet. Click New to start one.", projectId,
       (p) => p.name, (p) => "Created " + when(p.created_at), (p) => openProject(p.id));
+    const change = (p, archive) => guard(async () => {
+      if (!window.confirm((archive ? "Archive " : "Restore ") + p.name + "? " +
+        (archive ? "Only empty projects can be archived. Nothing is permanently deleted." : "This returns the project to your active list."))) return;
+      await post("project_lifecycle", {projectId:p.id,version:p.lifecycle_version,archive,confirmed:true});
+      if (archive && projectId === p.id) {
+        projectId=null;threadId=null;uploads=[];showFiles();closeThread();
+        $("tNew").disabled=true;$("notes").hidden=true;$("agents").hidden=true;
+        $("tForm").hidden=true;$("tList").replaceChildren(el("li","empty","Pick a project."));
+      }
+      await loadProjects();
+      say(archive ? "Project archived." : "Project restored.","ok");
+    });
+    for (const [i,p] of projects.entries()) {
+      const row=$("pList").children[i];
+      const button=el("button","note","Archive");button.type="button";
+      button.setAttribute("aria-label","Archive project "+p.name);
+      button.addEventListener("click",change(p,true));row.append(button);
+    }
+    const list=$("pArchived");list.replaceChildren();
+    if (!archived.length) list.append(el("li","empty","No archived projects."));
+    for (const p of archived) {
+      const row=el("li");row.append(el("span",null,p.name));
+      const button=el("button","note","Restore");button.type="button";
+      button.setAttribute("aria-label","Restore project "+p.name);
+      button.addEventListener("click",change(p,false));row.append(button);list.append(row);
+    }
   }
 
   const money = (n) => "$" + Number(n || 0).toFixed(2);
