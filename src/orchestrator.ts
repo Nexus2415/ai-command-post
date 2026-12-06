@@ -101,10 +101,27 @@ export interface Deps {
   images?: ImageFetch;
 }
 
-// Only the engine's current subject and verified parent are used for retrieval.
+// Snapshot is scoped to this tick's local deps; never borrow lineage from a different run.
+const referenceIssues = new WeakMap<Deps, readonly Issue[]>();
 function referenceContext(d: Deps, subject: Issue, parent?: Issue): string {
   const bound = parent && subject.parentId === parent.id && !parent.childrenIncomplete && parent.childIds.includes(subject.id) ? parent : undefined;
-  return cortexFor(subject, d.cfg.githubRepos, (d.now ?? Date.now)(), bound);
+  const goal = isGoal(subject) ? subject : bound && isGoal(bound) ? bound : undefined;
+  let root: Issue | undefined;
+  if (goal && goal.parentId === null) {
+    const identifier = objectiveOf(goal.description);
+    const candidates = (referenceIssues.get(d) ?? []).filter(i => i.identifier === identifier);
+    const candidate = candidates.length === 1 ? candidates[0] : undefined;
+    if (candidate && isObjective(candidate) && candidate.stateType === "started" &&
+        (candidate.projectId ?? null) === (goal.projectId ?? null)) {
+      // Match the engine-generated link and copied objective, not a free-text mention or a model's invented parent.
+      // A revised or missing objective fails closed for inherited context. Public facts never authorize execution.
+      const canonical = goalDescription(candidate, "");
+      const suffix = canonical.slice(canonical.indexOf("\n\n---\n"));
+      if (goal.description.startsWith(canonical.split("\n")[0] + "\n") &&
+          goal.description.endsWith(suffix)) root = candidate;
+    }
+  }
+  return cortexFor(subject, d.cfg.githubRepos, (d.now ?? Date.now)(), bound, root);
 }
 
 export interface TickReport {
@@ -1165,6 +1182,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
   const d: Deps = { ...deps, clients: runnableClients(deps.clients) };
   const report: TickReport = { active: d.cfg.active, planned: [], worked: [], reconciled: [], waiting: [], errors: [] };
   const issues = await d.store.listOpenAndRecent(d.cfg.linearTeamKey);
+  referenceIssues.set(d, issues);
   const byId = new Map(issues.map((i) => [i.id, i]));
 
   // A command whose sub-task list wasn't read in full is neither planned again (it may already have sub-tasks)
