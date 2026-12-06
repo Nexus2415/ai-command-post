@@ -2,7 +2,7 @@
   "name": "Arnexyia",
   "short_name": "Arnexyia",
   "description": "The Intelligence Behind Operations. Ask the AI team, with spend caps and a stop switch.",
-  "start_url": "/home.html",
+  "start_url": "/workspace.html",
   "scope": "/",
   "display": "standalone",
   "background_color": "#03101a",
