@@ -54,3 +54,11 @@ test("the workflow waits out the claim lease, re-checks before starting, calls n
   assert.match(engine, /^name: Engine tick$/m);
   for (const p of [".github/workflows/engine-watchdog.yml", "src/watchdog.ts"]) assert.throws(() => prPath(p), /protected/);
 });
+
+test("ARN-257: a run cancelled while queued doesn't count as a failure; one cancelled near the limit does", () => {
+  const yml = readFileSync(new URL("../.github/workflows/engine-watchdog.yml", import.meta.url), "utf8");
+  const line = yml.split("\n").find((l) => l.includes("failures=$(gh api"))!;
+  assert.match(line, /\.conclusion == "failure" or \.conclusion == "timed_out"/);
+  assert.match(line, /\.conclusion == "cancelled" and \.run_started_at != null and .*>= 1440/, "only a cancel after 24+ minutes counts");
+  assert.equal((ENGINE_TIMEOUT_MINUTES - 1) * 60, 1440, "the threshold matches the decision's time-limit rule");
+});
