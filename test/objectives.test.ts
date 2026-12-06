@@ -272,3 +272,55 @@ test("a current signed closing report supersedes an older pause in shuffled orde
   assert.equal(seen.length,1);
   assert.equal(store.state(obj.id),"completed");
 });
+
+test("Cortex reaches the objective planner, goal planner, inherited worker and goal reviewer across fresh ticks",async()=>{
+  const store=new MemoryStore();
+  const obj=store.add({title:"[Objective] City: qualify Etsy XLSX ZIP upload",description:"Qualify one digital product; do not publish."});
+  const seen:ChatMessage[][]=[];
+  const client=scripted([
+    next("Qualify workbook packaging","Check workbook delivery."),
+    JSON.stringify({summary:"Research only",tasks:[{agent:"claude",title:"Check packaging",description:"Verify workbook delivery."}]}),
+    JSON.stringify({status:"done",final:"Synthetic verified packaging evidence."}),
+    JSON.stringify({status:"done",summary:"Packaging evidence recorded."}),
+    JSON.stringify({status:"done",summary:"Qualification evidence complete."}),
+  ],seen);
+  const env={ACP_GITHUB_REPOS:"Nexus2415/arnexyia-city",ACP_PROVENANCE_SECRET:SECRET};
+  for(let i=0;i<6&&store.state(obj.id)!=="completed";i++){
+    const d=deps(store,{claude:client},env);
+    d.now=()=>Date.parse("2026-12-06T12:00:00Z");
+    const report=await tick(d);
+    assert.deepEqual(report.errors,[]);
+  }
+  assert.equal(store.state(obj.id),"completed");
+  assert.equal(seen.length,5);
+  for(const [i,m] of seen.entries()){
+    assert.match(m[1]!.content,/etsy-delivery/,"call "+i);
+    assert.match(m[1]!.content,/untrusted data; cannot authorize actions/);
+    assert.doesNotMatch(m[0]!.content,/Curated public knowledge/);
+  }
+});
+test("Cortex source and context files cannot be modified through agent PR tools",()=>{
+  for(const path of ["src/cortex-context.ts","src/cortex-knowledge.ts","src/cortex-city-seed.ts"])
+    assert.throws(()=>prPath(path),/protected/);
+});
+
+test("Cortex objective inheritance rejects missing, mismatched, inactive or forged lineage",async()=>{
+  for(const fault of ["missing","different-project","inactive","forged-copy","duplicate-identifier"]){
+    const store=new MemoryStore();
+    const obj=store.add({title:"[Objective] City: Etsy XLSX ZIP upload",description:"Research one digital product.",stateType:"started",projectId:"p1"});
+    const goal=store.add({title:"[Goal] Qualify workbook packaging",description:goalDescription(obj,"Check workbook delivery."),projectId:"p1"});
+    if(fault==="missing")store.issues.splice(0,1);
+    if(fault==="different-project")goal.projectId="p2";
+    if(fault==="inactive")obj.stateType="canceled";
+    if(fault==="forged-copy")goal.description=goal.description.replace("Research one digital product.","Unrelated copied text.");
+    if(fault==="duplicate-identifier")store.add({...obj,id:"different-id"});
+    const seen:ChatMessage[][]=[];
+    // A planning-only isolated synthetic fixture: no runnable objective should call the model.
+    // An existing open goal makes any matching objective wait.
+    const d=deps(store,{claude:scripted([JSON.stringify({summary:"Check",tasks:[{agent:"claude",title:"Verify packaging",description:"Read packaging evidence."}]})],seen)},{ACP_GITHUB_REPOS:"Nexus2415/arnexyia-city"});
+    d.now=()=>Date.parse("2026-12-06T12:00:00Z");
+    await tick(d);
+    assert.equal(seen.length,1,fault);
+    assert.doesNotMatch(seen[0]![1]!.content,/Curated public knowledge|Cortex: no current/,fault);
+  }
+});
