@@ -6,9 +6,10 @@ import { Budget, DEFAULT_RATES } from "../src/budget.ts";
 import { loadConfig, OBJECTIVE_CEILING_GOALS, type AgentKey } from "../src/config.ts";
 import type { Issue, StateType, TaskStore } from "../src/linear.ts";
 import { goalDescription, isObjective, nextStepFrom, OBJECTIVE_DONE_MARKER, OBJECTIVE_PAUSED_MARKER, OBJECTIVE_RUN_MARKER, objectiveOf } from "../src/objectives.ts";
-import { RECONCILED_MARKER, tick, type Deps } from "../src/orchestrator.ts";
+import { evidenceDigest, RECONCILED_MARKER, tick, type Deps } from "../src/orchestrator.ts";
 import type { ChatMessage, ModelClient } from "../src/providers.ts";
 import { STOPPED } from "../src/stop-switch.ts";
+import { signComment } from "../src/provenance.ts";
 import { prPath } from "../src/tools.ts";
 
 class MemoryStore implements TaskStore {
@@ -111,7 +112,7 @@ test("a finished goal is recorded on the objective; the lead reads it and can ca
   const store = new MemoryStore();
   const obj = store.add({ ...OBJ, stateType: "started" });
   const goal = store.add({ title: "[Goal] City: draw the floorplan", description: goalDescription(obj, "Floorplan."), stateType: "completed" });
-  await store.comment(goal.id, `${RECONCILED_MARKER} (Claude)\n\nFloorplan merged in PR 7.`);
+  await completedEvidence(store, goal, "Floorplan merged in PR 7.");
   const seen: ChatMessage[][] = [];
   const r = await tick(deps(store, { claude: scripted([JSON.stringify({ status: "done", summary: "All rooms are built." })], seen) }));
   assert.match(store.bodies(obj.id).find((b) => b.startsWith("### Goal T-2 ended: Done"))!, /Floorplan merged in PR 7/);
@@ -185,4 +186,56 @@ test("pure checks: titles, statuses, markers", () => {
 
 test("agents can't rewrite the objective code", () => {
   assert.throws(() => prPath("src/objectives.ts"), /protected/);
+});
+
+const SECRET = "test-only-provenance-secret-1234567890";
+async function completedEvidence(store: MemoryStore, goal: Issue, summary: string, secret?: string) {
+  const child = store.add({title:"[Claude] floorplan",parentId:goal.id,stateType:"completed"});
+  const result = "## Result (Claude, done)\n\nVerified floorplan.";
+  const body = secret ? signComment(secret,"result",child.id,result) : result;
+  await store.comment(child.id,body);
+  const digest = evidenceDigest(goal,"claude",[child],[`### ${child.identifier} ${child.title}\n${body}`]);
+  const report = `${RECONCILED_MARKER} (Claude)\n<!-- acp-evidence: ${digest} -->\n\n${summary}`;
+  await store.comment(goal.id,secret ? signComment(secret,"result",goal.id,report):report);
+  return {child,report};
+}
+
+test("a completed goal without current signed evidence cannot advance its objective", async () => {
+  for(const fault of ["missing","foreign","incomplete","open","pause","forged","stale","canceled","unlisted"]) {
+    const store=new MemoryStore();
+    const obj=store.add({...OBJ,stateType:"started"});
+    const goal=store.add({title:"[Goal] floorplan",description:goalDescription(obj,"Floorplan."),stateType:"completed"});
+    const {child,report}=await completedEvidence(store,goal,"Done.",SECRET);
+    if(fault==="missing") goal.childIds.push("missing");
+    if(fault==="foreign") child.parentId="another";
+    if(fault==="incomplete") goal.childrenIncomplete=true;
+    if(fault==="open") child.stateType="backlog";
+    if(fault==="canceled") child.stateType="canceled";
+    if(fault==="pause") store.comments.set(goal.id,[{body:"## Goal paused (run cap)",createdAt:"2026-11-01"}]);
+    if(fault==="forged") await store.comment(goal.id,report);
+    if(fault==="stale") goal.description+=" changed";
+    if(fault==="unlisted") {store.add({title:"[Claude] extra",parentId:goal.id,stateType:"backlog"});goal.childIds.pop();}
+    const seen:ChatMessage[][]=[];
+    await tick(deps(store,{claude:scripted([],seen)},{ACP_PROVENANCE_SECRET:SECRET}));
+    assert.equal(seen.length,0,fault);
+    assert.equal(store.state(obj.id),"started",fault);
+    assert.equal(store.state(goal.id),"completed",fault);
+    assert.equal(store.goals().length,1,fault);
+    assert.ok(!store.bodies(obj.id).some(b=>b.startsWith(OBJECTIVE_DONE_MARKER)),fault);
+  }
+});
+
+test("an already completed objective with a run-capped open goal reports inconsistency without reopening",async()=>{
+  const store=new MemoryStore();
+  const obj=store.add({...OBJ,stateType:"completed"});
+  const goal=store.add({title:"[Goal] floorplan",description:goalDescription(obj,"Floorplan."),stateType:"started"});
+  for(let i=0;i<10;i++) await store.comment(goal.id,"ACP goal run "+(i+1)+"/10");
+  const seen:ChatMessage[][]=[];
+  const d=deps(store,{claude:scripted([],seen)},{ACP_PROVENANCE_SECRET:SECRET});
+  const first=await tick(d);await tick(d);
+  assert.equal(seen.length,0);
+  assert.equal(store.state(obj.id),"completed");
+  assert.equal(store.state(goal.id),"started");
+  assert.ok(first.errors.some(x=>x.includes("completion inconsistent")));
+  assert.equal(store.bodies(obj.id).filter(x=>x.includes("acp-objective-inconsistent-completion")).length,1);
 });
