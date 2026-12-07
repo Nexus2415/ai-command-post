@@ -1,11 +1,13 @@
 // Owner-created workspace-to-Linear display linkage. Not an execution grant.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { isId } from "./workspace-store.js";
-// Separate from login credentials. Existing engine provenance key is domain-separated here; old verification keys may be retained on rotation.
+// Dedicated display-link key only. Never fall back to the engine provenance or login credential.
 export function workspaceLinkKeys(env){
-  const current=String(env.ACP_PROVENANCE_SECRET||env.ACP_PROVENCE_SECRET||"").trim();
-  const old=String(env.ACP_WORKSPACE_LINK_PREVIOUS_KEYS||"").split(",").map(s=>s.trim()).filter(s=>s.length>=32).slice(0,8);
-  return {current:current.length>=32?current:null,verify:[...new Set([current,...old].filter(s=>s.length>=32))]};
+  const current=String(env.ACP_WORKSPACE_LINK_SECRET||"").trim();
+  const forbidden=new Set([env.ACP_SITE_PASSWORD,env.ACP_PROVENANCE_SECRET,env.ACP_PROVENCE_SECRET].map(x=>String(x||"").trim()).filter(Boolean));
+  const usable=k=>k.length>=32&&!forbidden.has(k);
+  const old=String(env.ACP_WORKSPACE_LINK_PREVIOUS_KEYS||"").split(",").map(s=>s.trim()).filter(usable).slice(0,8);
+  return {current:usable(current)?current:null,verify:[...new Set([current,...old].filter(usable))]};
 }
 const marker = /^<!-- acp-workspace:v1:([a-f0-9-]{36}):([a-f0-9]{64}) -->$/;
 const mac = (secret, issueId, projectId) => createHmac("sha256",secret).update("acp-workspace-display-v1:"+issueId+":"+projectId).digest("hex");
