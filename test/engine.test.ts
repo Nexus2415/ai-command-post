@@ -896,7 +896,7 @@ test("paid execution confirms reservation before provider, persists actual settl
     const fresh=new Budget({capUsd:1,path:null,remote:structuredClone(remote)});
     assert.equal(fresh.spentUsd(),ledger.entries[0]!.usd);
     return {text:JSON.stringify({status:"done",final:"Synthetic evidence."}),inputTokens:100,outputTokens:50,
-      reportedUsage:{requestedModel:"claude-sonnet-5-5",reportedModel:"claude-sonnet-5-5",totalInputTokens:100,outputTokens:50,cacheReadTokens:0,cacheWriteTokens:0}};
+      reportedUsage:{provider:"anthropic",responseId:"synthetic-1",reasoningTokens:null,requestedModel:"claude-sonnet-5-5",reportedModel:"claude-sonnet-5-5",totalInputTokens:100,outputTokens:50,cacheReadTokens:0,cacheWriteTokens:0}};
   }}},{ACP_MONTHLY_BUDGET_USD:"1"});
   d.ledgerCheckpoint=checkpoint;
   await tick(d);
