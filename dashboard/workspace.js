@@ -122,7 +122,13 @@
     $("projectSubmitStatus").textContent=draft?.message || "";
     renderProjectWork(workOverview);
   }
+  function syncProjectStart() {
+    const ready=workOverview?.workspaceLinkReady===true;
+    $("projectStart").disabled=halted||busy||!ready;
+    $("projectLinkUnavailable").hidden=ready;
+  }
   function renderProjectWork(o) {
+    syncProjectStart();
     const W=window.ACPWork;
     if (!projectId || $("projectWork").hidden || !W) return;
     if (!o) {
@@ -157,7 +163,7 @@
   // on the same immutable draft; a failed confirmation must not silently create another objective.
   $("projectWorkForm").addEventListener("submit", async ev=>{
     ev.preventDefault();
-    if(!projectId||busy||halted)return;
+    if(!projectId||busy||halted||workOverview?.workspaceLinkReady!==true)return;
     const id=projectId, text=$("projectPrompt").value.trim();
     if(!text||text.length>4000)return;
     let draft=workDrafts.get(id);
@@ -182,7 +188,7 @@
     } catch(e){
       draft.message="Not confirmed. Check the work board before retrying this same draft. "+e.message;
       if(projectId===id)$("projectSubmitStatus").textContent=draft.message;
-    } finally {busy=false;$("projectStart").disabled=halted;$("projectResolve").disabled=false;}
+    } finally {busy=false;syncProjectStart();$("projectResolve").disabled=false;}
   });
   $("projectResolve").addEventListener("click",async()=>{
     const id=projectId, draft=workDrafts.get(id);
@@ -197,7 +203,7 @@
       if(projectId===id){$("projectPrompt").value="";$("projectPrompt").readOnly=false;$("projectResolve").hidden=true;$("projectSubmitStatus").textContent=j.identifier+" exists and is linked to this project. Original request contents and execution are not verified.";}
       await refreshProjectWork();
     }catch(e){draft.message="Not resolved. Keep the original submission reference. "+e.message;if(projectId===id)$("projectSubmitStatus").textContent=draft.message;}
-    finally{busy=false;$("projectResolve").disabled=false;$("projectStart").disabled=halted;}
+    finally{busy=false;$("projectResolve").disabled=false;syncProjectStart();}
   });
   $("projectRefresh").addEventListener("click",()=>refreshProjectWork());
   $("projectChat").addEventListener("click",()=>{ $("chatSection").open=true;setDrawer(true);$("tNew").focus(); });
@@ -919,7 +925,7 @@
     // Runs before the stop request is sent, so only the page's earlier requests are cancelled.
     if (halted && s.local) for (const c of [...inflight]) c.abort();
     $("cSend").disabled = halted;
-    $("projectStart").disabled = halted || busy;
+    syncProjectStart();
     $("cRetry").disabled = halted;
     $("cDiscuss").disabled = halted;
     for (const b of $("aList").querySelectorAll(".btn:not(.reject)")) b.disabled = halted;
