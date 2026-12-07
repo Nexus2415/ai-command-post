@@ -90,3 +90,46 @@ test("workspace linking never uses an engine credential or login password",()=>{
   assert.deepEqual(workspaceLinkKeys({ACP_PROVENANCE_SECRET:key,ACP_SITE_PASSWORD:"p".repeat(32)}),{current:null,verify:[]});
   assert.deepEqual(workspaceLinkKeys({ACP_WORKSPACE_LINK_SECRET:key,ACP_PROVENANCE_SECRET:key,ACP_WORKSPACE_LINK_PREVIOUS_KEYS:key}),{current:null,verify:[]});
 });
+
+test("pre-write prompt rejection is explicit but a lost issue-create receipt remains uncertain",async()=>{
+  let calls=0;
+  const f=(async(url:any)=>{
+    calls++;
+    if(String(url).includes("/ws_projects?"))return Response.json([{id:PID}]);
+    if(String(url).includes("/ws_control?"))return Response.json([{stopped:false}]);
+    throw Error("synthetic connection lost");
+  }) as typeof fetch;
+  const tooLarge=await handle(req({...body,text:"字".repeat(3000)}),env,f);
+  assert.equal(tooLarge.status,413);
+  assert.equal((tooLarge.body as any).issueCreateAttempted,false);
+  assert.equal(calls,0);
+  const lost=await handle(req(body),env,f);
+  assert.equal(lost.status,502);
+  assert.notEqual((lost.body as any).issueCreateAttempted,false);
+  assert.equal(calls,3);
+});
+test("guarded project selection resynchronizes Start work after clearing busy",async()=>{
+  const js=readFileSync(new URL("../dashboard/workspace.js",import.meta.url),"utf8");
+  const start=js.indexOf("  const guard ="),end=js.indexOf("\n  function toggle",start);
+  assert.ok(start>=0&&end>start);
+  const context:any={busy:false,states:[],say:()=>{},syncProjectStart(){context.states.push(context.busy);}};
+  runInNewContext(js.slice(start,end)+"\nthis.run=guard(async()=>{this.states.push(busy);});",context);
+  await context.run();
+  assert.deepEqual(context.states,[true,false]);
+});
+test("first definitive rejection releases the draft but an earlier unknown submission retains its key",async()=>{
+  const js=readFileSync(new URL("../dashboard/workspace.js",import.meta.url),"utf8");
+  const start=js.indexOf('$("projectWorkForm").addEventListener("submit"'),end=js.indexOf('$("projectResolve").addEventListener',start);
+  assert.ok(start>=0&&end>start);
+  for(const prior of [false,true]){
+    const elements:any={};
+    const draft={text:"test",key:"original-key",message:""};
+    const workDrafts=new Map(prior?[[PID,draft]]:[]);
+    const context:any={projectId:PID,projectName:"Synthetic",busy:false,halted:false,workOverview:{workspaceLinkReady:true},workDrafts,crypto:{randomUUID:()=>"fresh-key"},window:{confirm:()=>true,ACPWork:{validIssueId:()=>false}},say:()=>{},syncProjectStart:()=>{},AbortSignal,fetch:async()=>Response.json({error:"Too large",issueCreateAttempted:false},{status:413}),$: (id:string)=>elements[id]??=({value:"test",addEventListener:(_e:string,fn:any)=>{context.submit=fn;}})};
+    runInNewContext(js.slice(start,end),context);
+    await context.submit({preventDefault(){}});
+    assert.equal((workDrafts.get(PID) as any).key,prior?"original-key":undefined);
+    assert.equal(elements.projectPrompt.readOnly,prior);
+    assert.equal(elements.projectResolve.hidden,!prior);
+  }
+});
