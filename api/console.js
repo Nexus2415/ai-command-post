@@ -149,7 +149,7 @@ export async function handle(req, env, f = fetch, now = () => new Date()) {
         return {...it,...(reviews.has(it.id)?{review:reviews.get(it.id)}:{}),
           ...(workspaceProjectId?{workspaceProjectId}:{}),...(objectiveLink?{objectiveLink}:{})};
       });
-      return { status: 200, body: { ...board, issues, ...engine, activity, workspaceLinksVerified: linkKeys.verify.length>0 && !nodes.some(n=>typeof n.description==="string" && n.description.startsWith("<!-- acp-workspace:") && !workspaceRoot(n,linkKeys.verify)) } };
+      return { status: 200, body: { ...board, issues, ...engine, activity, workspaceLinkReady: !!linkKeys.current, workspaceLinksVerified: linkKeys.verify.length>0 && !nodes.some(n=>typeof n.description==="string" && n.description.startsWith("<!-- acp-workspace:") && !workspaceRoot(n,linkKeys.verify)) } };
     }
     const data = await gql(env, f, THREAD, { identifier: body.identifier });
     if (!data.issue || !inScope(data.issue)) return error(404, "Issue not found in this operation.");
