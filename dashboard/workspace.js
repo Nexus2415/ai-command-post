@@ -167,6 +167,7 @@
     const id=projectId, text=$("projectPrompt").value.trim();
     if(!text||text.length>4000)return;
     let draft=workDrafts.get(id);
+    const freshAttempt=!draft?.key;
     if(draft?.key&&draft.text!==text){say("Resolve the unconfirmed earlier submission before changing this draft.","warn");return;}
     if(!draft?.key){
       if(!window.confirm("Start this objective for "+projectName+"? Your prompt will be filed in the shared operations board."))return;
@@ -178,6 +179,13 @@
       const r=await fetch("/api/intake",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({intent:"objective",text,idempotencyKey:draft.key,workspaceProjectId:id}),signal:AbortSignal.timeout(30000)});
       const j=await r.json().catch(()=>({}));
       if(r.status===401&&window.ACPSession){window.ACPSession.expired();return;}
+      if(!r.ok&&freshAttempt&&j.issueCreateAttempted===false){
+        // This request was rejected before issue creation; an older uncertain attempt never takes this path.
+        const message="Not filed. Edit your prompt and try again. "+(j.error||"Request rejected.");
+        workDrafts.set(id,{text,message});
+        if(projectId===id){$("projectPrompt").readOnly=false;$("projectResolve").hidden=true;$("projectSubmitStatus").textContent=message;}
+        return;
+      }
       if(!r.ok||!window.ACPWork.validIssueId(j.identifier))throw Error(j.error||"Submission not confirmed.");
       workDrafts.delete(id);
       if(projectId===id){
@@ -691,7 +699,7 @@
     if (ev) ev.preventDefault();
     if (busy) return;
     busy = true; say("");
-    try { await fn(); } catch (e) { say(e.message, "err"); } finally { busy = false; }
+    try { await fn(); } catch (e) { say(e.message, "err"); } finally { busy = false; syncProjectStart(); }
   };
 
   function toggle(formId, inputId, show) { $(formId).hidden = !show; if (show) $(inputId).focus(); }
