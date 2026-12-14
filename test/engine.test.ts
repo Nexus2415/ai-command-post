@@ -959,3 +959,52 @@ test("stop after durable reservation but before provider dispatch preserves the 
   assert.equal((remote as unknown as LedgerState).entries.length,1);
   assert.equal((remote as unknown as LedgerState).entries[0]!.reportedUsd,undefined);
 });
+
+
+test("ARN-274: a fresh objective tick cannot spend an unresolved prior reservation again",async(t)=>{
+  const {memoryClaims}=await import("../src/claims.ts");
+  const store=new MemoryStore();
+  const obj=store.add({title:"[Objective] Build a synthetic milestone",description:"Fictional acceptance criteria."});
+  const rows=new Map<string,{executor:string;run:string;at:number}>();
+  // Synthetic fixed output rate: the cap allows a single 8k planning reservation, not two.
+  // No real provider or actual bill; input cost is zero to isolate reservation admission.
+  const rates={...TEST_RATES,claude:{inputPerM:0,outputPerM:10,freeTier:false}};
+  const cap="0.12";
+  let remote:unknown=null,dispatches=0;
+  const fresh=()=>{
+    const d=deps(store,{claude:{async chat(){
+      dispatches++;
+      const ledger=remote as LedgerState;
+      assert.equal(ledger.entries.length,1,"reservation exists before dispatch");
+      assert.equal(ledger.entries[0]!.issue,obj.identifier);
+      assert.equal(ledger.entries[0]!.reportedUsd,undefined);
+      throw new ProviderError("claude",401,"synthetic lost response");
+    }}},{ACP_MONTHLY_BUDGET_USD:cap,ACP_DEFAULT_LEAD:"claude",ACP_PROVENANCE_SECRET:"test-only-provenance-secret-arn274"});
+    d.budget=new Budget({capUsd:d.cfg.monthlyBudgetUsd,path:null,rates,remote:structuredClone(remote)});
+    d.claims=memoryClaims(rows);
+    d.ledgerCheckpoint=new LedgerCheckpoint({read:async()=>structuredClone(remote),write:async c=>{remote=ledgerFromContent(c);}},structuredClone(remote));
+    return d;
+  };
+  const first=fresh();
+  await tick(first);
+  assert.equal(dispatches,1);
+  assert.equal(store.issues.length,1,"no goal created from a lost response");
+  const saved=structuredClone(remote) as LedgerState;
+  assert.equal(saved.entries.length,1);
+  assert.equal(saved.entries[0]!.reportedUsd,undefined);
+  assert.ok(saved.entries[0]!.usd>0);
+  const expected=first.budget.spentUsd();
+  assert.ok(expected<Number(cap)&&expected*2>Number(cap));
+  for(let i=0;i<2;i++){
+    const next=fresh();
+    assert.equal(next.budget.spentUsd(),expected,"fresh engine retained the reservation");
+    assert.equal(next.budget.summary().unreportedCalls,1);
+    const report=await tick(next);
+    assert.equal(dispatches,1,"duplicate wake cannot dispatch another unaffordable call");
+    assert.equal(store.issues.length,1,"no fabricated goal");
+    assert.notEqual(obj.stateType,"completed","no fabricated completion");
+    assert.ok(report.waiting.some(s=>s.includes(obj.identifier)&&s.includes("left of")),"budget hold is visible");
+    assert.deepEqual(remote,saved,"no duplicate or erased durable reservation");
+  }
+  t.diagnostic(`observed provider dispatches=${dispatches}, durable reservations=${(remote as LedgerState).entries.length}, unreported=${fresh().budget.summary().unreportedCalls}`);
+});
