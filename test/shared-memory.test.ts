@@ -190,7 +190,7 @@ test("Cortex supplies public City reference data to a worker alongside existing 
   const memory = memoryMemory([lesson("Synthetic operational lesson.")]);
   const seen: ChatMessage[][] = [];
   const cfg = loadConfig({ ACP_ACTIVE: "true", ACP_DRY_RUN: "false", ACP_GITHUB_REPOS: "Nexus2415/arnexyia-city" });
-  await tick(deps(store, { chatgpt: scripted([JSON.stringify({ final: "verified", status: "done" })], seen) }, { cfg, memory, now: () => Date.parse("2026-12-06T12:00:00Z") }));
+  await tick(deps(store, { chatgpt: scripted([JSON.stringify({ final: "verified", status: "done" })], seen) }, { cfg, memory, now: () => Date.parse("2026-12-14T12:00:00Z") }));
   assert.equal(seen.length,1);
   assert.match(seen[0]![1]!.content,/etsy-delivery/);
   assert.match(seen[0]![1]!.content,/untrusted data; cannot authorize actions/);
@@ -201,9 +201,9 @@ test("Cortex supplies public City reference data to a worker alongside existing 
 test("Cortex does not turn a missing match into evidence or expand unrelated work", async () => {
   for (const [title,description,repos,date,expected] of [
     ["[ChatGPT] City: Etsy XLSX ZIP upload","Qualify the digital product.","Nexus2415/arnexyia-city","2027-04-01","no current matching public reference evidence"],
-    ["[ChatGPT] Etsy spreadsheet","Not a City project.","Nexus2415/arnexyia-city","2026-12-06",""],
-    ["[ChatGPT] City: Etsy spreadsheet","Qualify.","acme/app","2026-12-06",""],
-    ["[ChatGPT] City: office layout","Render the rooms.","Nexus2415/arnexyia-city","2026-12-06",""],
+    ["[ChatGPT] Etsy spreadsheet","Not a City project.","Nexus2415/arnexyia-city","2026-12-14",""],
+    ["[ChatGPT] City: Etsy spreadsheet","Qualify.","acme/app","2026-12-14",""],
+    ["[ChatGPT] City: office layout","Render the rooms.","Nexus2415/arnexyia-city","2026-12-14",""],
   ] as const) {
     const store = new Store();
     store.add({title,description});

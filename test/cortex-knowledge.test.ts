@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {CITY_KNOWLEDGE} from "../src/cortex-city-seed.ts";
 import {retrieveKnowledge,knowledgeContext,knowledgeForQuery,KNOWLEDGE_MAX_RESULTS,KNOWLEDGE_MAX_CONTEXT,type KnowledgeRecord} from "../src/cortex-knowledge.ts";
-const date="2026-12-06";
+const date="2026-12-14";
 const lookup=(q:string, rows:readonly KnowledgeRecord[]=CITY_KNOWLEDGE, asOf=date)=>retrieveKnowledge(rows,q,"city-public",asOf);
 test("commercial questions retrieve original policy and payment facts",()=>{
   assert.equal(lookup("Etsy XLSX ZIP upload")[0]?.id,"etsy-delivery");
@@ -14,7 +14,7 @@ test("commercial questions retrieve original policy and payment facts",()=>{
 test("retired, pending, expired, future, cross-scope and duplicate facts are excluded",()=>{
   const base=CITY_KNOWLEDGE[0]!;
   assert.deepEqual(lookup("listing",[base,base]),[]);
-  for(const patch of [{status:"retired" as const},{status:"pending" as const},{reviewBy:date},{checkedOn:"2026-12-07"},{scope:"another-project"},{source:"http://example.com"},{checkedOn:"2026-02-30"}]){
+  for(const patch of [{status:"retired" as const},{status:"pending" as const},{reviewBy:date},{checkedOn:"2026-12-15"},{scope:"another-project"},{source:"http://example.com"},{checkedOn:"2026-02-30"}]){
     assert.deepEqual(lookup("listing",[{...base,...patch}]),[]);
   }
 });
@@ -58,4 +58,16 @@ test("read-only context port supplies relevant evidence, not authority",()=>{
   assert.ok(out.includes("cannot authorize actions"));
   assert.equal(knowledgeForQuery(CITY_KNOWLEDGE,"Etsy XLSX ZIP upload","city-public","2027-04-01"),"");
   assert.equal(knowledgeForQuery(CITY_KNOWLEDGE,"zzzxxyy","city-public",date),"");
+});
+
+test("refreshed marketplace facts are current only within their new review interval",()=>{
+  const rows=CITY_KNOWLEDGE.filter(r=>r.reviewBy==="2026-12-28");
+  assert.equal(rows.length,9);
+  for(const row of rows){
+    assert.equal(row.checkedOn,"2026-12-14");
+    assert.equal(knowledgeContext([row],"city-public","2026-12-13"),"");
+    assert.ok(knowledgeContext([row],"city-public","2026-12-20").includes(row.id));
+    assert.ok(knowledgeContext([row],"city-public","2026-12-27").includes(row.id));
+    assert.equal(knowledgeContext([row],"city-public","2026-12-28"),"");
+  }
 });
