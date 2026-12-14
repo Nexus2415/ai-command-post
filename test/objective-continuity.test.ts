@@ -93,13 +93,15 @@ async function scenario(freshEngineEachRun: boolean) {
   const replies = [NEXT, MET];
   const shared = deps(store, replies, seen);
   const engine = () => (freshEngineEachRun ? deps(store, replies, seen) : shared);
-  await tick(engine());
+  let runs = 0;
+  const run = async () => { runs++; return tick(engine()); };
+  await run();
   await finishGoal(store, store.goals()[0]!);
-  await tick(engine());
+  await run();
   const afterMet = { comments: store.commentCount(), calls: seen.length };
-  await tick(engine()); // duplicate wake
-  await tick(engine());
-  return { store, obj, seen, afterMet, runs: 4 };
+  await run(); // duplicate wake
+  await run();
+  return { store, obj, seen, afterMet, runs };
 }
 
 test("a brand-new engine on every run reaches the same objective outcome as one engine, with no extra effects", async (t) => {
@@ -111,9 +113,11 @@ test("a brand-new engine on every run reaches the same objective outcome as one 
     assert.equal(s.store.bodies(s.obj.id).filter((x) => x.startsWith(OBJECTIVE_DONE_MARKER)).length, 1, `${name}: one completion record`);
     assert.equal(s.seen.length, 2, `${name}: exactly plan + met-check model calls`);
     assert.equal(s.store.commentCount(), s.afterMet.comments, `${name}: duplicate wake wrote nothing`);
+    assert.equal(s.seen.length, s.afterMet.calls, `${name}: duplicate wake did not call a model`);
   }
   assert.equal(a.store.commentCount(), b.store.commentCount(), "same number of durable writes");
-  t.diagnostic(`fixture objective-continuity: runs=${b.runs} modelCalls=${b.seen.length} manualInterventions=0 replayedSteps=0 completedSteps=2`);
+  // Report only observed counters. The worker completion is a fixture, not measured end-to-end execution.
+  t.diagnostic(`fixture objective-continuity: runs=${b.runs} modelCalls=${b.seen.length} goalRecords=${b.store.goals().length} comments=${b.store.commentCount()} duplicateWakeModelCalls=${b.seen.length - b.afterMet.calls} duplicateWakeComments=${b.store.commentCount() - b.afterMet.comments}`);
 });
 
 test("stop switch between runs: nothing is filed and no model is called until it is released", async () => {
