@@ -113,58 +113,60 @@ const CREATE = `mutation Intake($input: IssueCreateInput!) { issueCreate(input: 
 const FIND = `query IntakeFind($id: String!) { issue(id: $id) { id identifier url team { id } project { id } } }`;
 
 // No model call, tool run or Eve execution happens here: this only files a Linear issue.
+// Only emitted before any Linear issue creation attempt; does not prove an earlier request did not create an issue.
+const rejected = (status, message) => ({ status, body: { error: message, issueCreateAttempted: false } });
 export async function handle(req, env, f = fetch, now = () => new Date()) {
-  if (!env.ACP_SITE_PASSWORD || !env.LINEAR_API_KEY) return error(503, "Intake is not configured.");
-  if (req.method !== "POST") return error(405, "POST only.");
-  if (!hasSitePassword(req, env)) return error(401, "Authentication required.");
-  if (!isSameOrigin(req)) return error(403, "Cross-site requests are not allowed.");
+  if (!env.ACP_SITE_PASSWORD || !env.LINEAR_API_KEY) return rejected(503, "Intake is not configured.");
+  if (req.method !== "POST") return rejected(405, "POST only.");
+  if (!hasSitePassword(req, env)) return rejected(401, "Authentication required.");
+  if (!isSameOrigin(req)) return rejected(403, "Cross-site requests are not allowed.");
   let body;
   try {
-    if (typeof req.body === "string" && Buffer.byteLength(req.body) > (req.body.includes('"images"') ? MAX_BODY_WITH_IMAGES : MAX_BODY)) return error(413, "Request too large.");
+    if (typeof req.body === "string" && Buffer.byteLength(req.body) > (req.body.includes('"images"') ? MAX_BODY_WITH_IMAGES : MAX_BODY)) return rejected(413, "Request too large.");
     body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-  } catch { return error(400, "Invalid JSON."); }
-  if (!body || typeof body !== "object" || Array.isArray(body)) return error(400, "Invalid request.");
+  } catch { return rejected(400, "Invalid JSON."); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return rejected(400, "Invalid request.");
   const size = Buffer.byteLength(JSON.stringify(body));
-  if (size > (Object.hasOwn(body, "images") ? MAX_BODY_WITH_IMAGES : MAX_BODY)) return error(413, "Request too large.");
+  if (size > (Object.hasOwn(body, "images") ? MAX_BODY_WITH_IMAGES : MAX_BODY)) return rejected(413, "Request too large.");
   if (["team", "teamId", "project", "projectId", "title", "description", "lead"].some(k => Object.hasOwn(body, k))) {
-    return error(400, "Scope and formatting are fixed by the server.");
+    return rejected(400, "Scope and formatting are fixed by the server.");
   }
   const { intent, text, idempotencyKey } = body;
-  if (!INTENTS.includes(intent)) return error(400, "intent must be command, goal, objective or question.");
-  if (Object.hasOwn(body, "images") && intent !== "goal" && intent !== "objective") return error(400, "Pictures can only be added to a goal or an objective.");
+  if (!INTENTS.includes(intent)) return rejected(400, "intent must be command, goal, objective or question.");
+  if (Object.hasOwn(body, "images") && intent !== "goal" && intent !== "objective") return rejected(400, "Pictures can only be added to a goal or an objective.");
   const pictures = readGoalImages(body.images);
-  if (pictures.error) return error(400, pictures.error);
-  if (typeof text !== "string" || !text.trim()) return error(400, "Text is required.");
-  if (text.length > MAX_TEXT) return error(413, `Text is limited to ${MAX_TEXT} characters.`);
-  if (typeof idempotencyKey !== "string" || !KEY_RE.test(idempotencyKey)) return error(400, "idempotencyKey is required (16-64 letters, digits, - or _).");
+  if (pictures.error) return rejected(400, pictures.error);
+  if (typeof text !== "string" || !text.trim()) return rejected(400, "Text is required.");
+  if (text.length > MAX_TEXT) return rejected(413, `Text is limited to ${MAX_TEXT} characters.`);
+  if (typeof idempotencyKey !== "string" || !KEY_RE.test(idempotencyKey)) return rejected(400, "idempotencyKey is required (16-64 letters, digits, - or _).");
 
   const lead = intent === "question" ? null : commandLead(env);
   if (intent !== "question" && !lead) {
-    return error(503, "Commands and goals are paused: no AI lead is authorized for new work. Nothing was filed. Questions still work.");
+    return rejected(503, "Commands and goals are paused: no AI lead is authorized for new work. Nothing was filed. Questions still work.");
   }
   const id = issueIdFor(idempotencyKey);
   // A workspace link is a display association only; the Linear team/project and lead remain server-fixed.
   let link = "";
   if (Object.hasOwn(body, "workspaceProjectId")) {
-    if (intent !== "objective" || !isId(body.workspaceProjectId)) return error(400, "Invalid workspace objective.");
-    if (!workspaceConfigured(env)) return error(503, "Workspace connection is unavailable.");
+    if (intent !== "objective" || !isId(body.workspaceProjectId)) return rejected(400, "Invalid workspace objective.");
+    if (!workspaceConfigured(env)) return rejected(503, "Workspace connection is unavailable.");
     const key=workspaceLinkKeys(env).current;
-    if(!key)return error(503,"Project work signing is unavailable; nothing was filed.");
+    if(!key)return rejected(503,"Project work signing is unavailable; nothing was filed.");
     try {
       const store = createSupabaseStore(env,f);
       const project = await store.getProject(body.workspaceProjectId.toLowerCase());
-      if (!project || project.id !== body.workspaceProjectId.toLowerCase()) return error(404, "Workspace project not found.");
+      if (!project || project.id !== body.workspaceProjectId.toLowerCase()) return rejected(404, "Workspace project not found.");
       const control = await store.getControl();
-      if (control?.stopped !== false) return error(409, "Work is stopped or its control state is unknown. Nothing was filed.");
+      if (control?.stopped !== false) return rejected(409, "Work is stopped or its control state is unknown. Nothing was filed.");
       link = workspaceMarker(key,id,project.id) + "\n";
-    } catch { return error(502, "Workspace project could not be verified; nothing was filed."); }
+    } catch { return rejected(502, "Workspace project could not be verified; nothing was filed."); }
   }
   // Pictures go to Linear's private storage first, so the goal is filed with its links or not at all.
   let imageLinks = [];
   try {
     if (pictures.images.length) imageLinks = await uploadGoalImages(pictures.images, (q, v) => gql(env, f, q, v), f);
   } catch {
-    return error(502, "The pictures could not be stored in Linear. Nothing was filed; try again.");
+    return rejected(502, "The pictures could not be stored in Linear. Nothing was filed; try again.");
   }
   const { title, description } = buildIssue(intent, text.trim(), lead, now().toISOString(), imageLinks);
   try {
