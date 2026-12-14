@@ -287,7 +287,7 @@ test("Cortex reaches the objective planner, goal planner, inherited worker and g
   const env={ACP_GITHUB_REPOS:"Nexus2415/arnexyia-city",ACP_PROVENANCE_SECRET:SECRET};
   for(let i=0;i<6&&store.state(obj.id)!=="completed";i++){
     const d=deps(store,{claude:client},env);
-    d.now=()=>Date.parse("2026-12-06T12:00:00Z");
+    d.now=()=>Date.parse("2026-12-14T12:00:00Z");
     const report=await tick(d);
     assert.deepEqual(report.errors,[]);
   }
@@ -318,7 +318,7 @@ test("Cortex objective inheritance rejects missing, mismatched, inactive or forg
     // A planning-only isolated synthetic fixture: no runnable objective should call the model.
     // An existing open goal makes any matching objective wait.
     const d=deps(store,{claude:scripted([JSON.stringify({summary:"Check",tasks:[{agent:"claude",title:"Verify packaging",description:"Read packaging evidence."}]})],seen)},{ACP_GITHUB_REPOS:"Nexus2415/arnexyia-city"});
-    d.now=()=>Date.parse("2026-12-06T12:00:00Z");
+    d.now=()=>Date.parse("2026-12-14T12:00:00Z");
     await tick(d);
     assert.equal(seen.length,1,fault);
     assert.doesNotMatch(seen[0]![1]!.content,/Curated public knowledge|Cortex: no current/,fault);
