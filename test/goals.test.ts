@@ -458,3 +458,46 @@ test("ARN-256: a goal closed early by a merged PR, with steps still open, is reo
   await tick(deps(store, {}));
   assert.equal(store.state(done.id), "completed", "a goal with the lead's closing report is never reopened");
 });
+
+test("ARN-272: interrupted goal state writes hold without duplicate review or overriding an owner reopening", async () => {
+  for (const committed of [false, true]) {
+    const store = new MemoryStore();
+    const goal = store.add({ title: "[Goal] Write a synthetic report" });
+    const seen: ChatMessage[][] = [];
+    const claude = scripted([planReply(1), JSON.stringify({ status: "done", summary: "Report written." })], seen);
+    const chatgpt = scripted([done("Synthetic report evidence.")]);
+    const env = { ACP_PROVENANCE_SECRET: "test-only-arn272-provenance-secret" };
+    const run = () => tick(deps(store, { claude, chatgpt }, env));
+    await run();
+    await run();
+    assert.equal(store.kids(goal.id).length, 1);
+    assert.equal(store.state(store.kids(goal.id)[0]!.id), "completed");
+    const setState = store.setState.bind(store);
+    let faults = 0;
+    store.setState = async (id, team, state) => {
+      if (id === goal.id && state === "completed" && faults === 0) {
+        faults++;
+        if (committed) await setState(id, team, state);
+        throw new Error("synthetic state acknowledgement lost");
+      }
+      await setState(id, team, state);
+    };
+    const failed = await run();
+    assert.equal(faults, 1);
+    assert.ok(failed.errors.some(e => e.includes("synthetic state acknowledgement lost")));
+    assert.equal(seen.length, 2);
+    assert.equal(store.state(goal.id), committed ? "completed" : "started");
+    const receipts = () => store.bodies(goal.id).filter(b => b.startsWith(RECONCILED_MARKER));
+    assert.equal(receipts().length, 1);
+    const original = receipts()[0];
+    const next = await run();
+    if (!committed) assert.ok(next.waiting.some(w => w.includes("owner must reconcile state")));
+    else await setState(goal.id, "ARN", "started"); // Owner deliberately reopens a committed goal.
+    const held = await run();
+    assert.ok(held.waiting.some(w => w.includes("owner must reconcile state")));
+    assert.equal(store.state(goal.id), "started");
+    assert.equal(seen.length, 2, "no duplicate model review");
+    assert.deepEqual(receipts(), [original]);
+    assert.equal(store.kids(goal.id).length, 1);
+  }
+});
