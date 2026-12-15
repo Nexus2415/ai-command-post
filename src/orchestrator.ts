@@ -714,6 +714,12 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
     report.waiting.push(`${goal.identifier}: lead cannot review the goal (${out.blocked})`);
     return;
   }
+  // Stop may have changed while the lead was reviewing. Hold every response-driven outcome.
+  const stop = await haltReason(d.halt);
+  if (stop) {
+    report.waiting.push(`${goal.identifier}: ${stop}`);
+    return;
+  }
   const parsed = extractJson(out);
   const summary = typeof parsed?.["summary"] === "string" ? (parsed["summary"] as string) : out.slice(0, 3000);
   if (parsed?.["status"] === "done") {
@@ -723,11 +729,6 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
     return;
   }
   const valid = validTasks(d, lead, parsed, room);
-  const stop = await haltReason(d.halt);
-  if (stop) {
-    report.waiting.push(`${goal.identifier}: ${stop}`);
-    return;
-  }
   if (!valid.length) {
     const why = room <= 0
       ? `This goal has used all ${d.cfg.goalMaxTasks} of its steps (ACP_GOAL_MAX_TASKS) and isn't finished.`
