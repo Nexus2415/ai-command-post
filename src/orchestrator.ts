@@ -542,7 +542,7 @@ async function verifiedGoalReport(d: Deps, goal: Issue, byId: Map<string, Issue>
 }
 
 function objectivePrompt(d: Deps, lead: AgentKey, left: number): string {
-  return `You are ${AGENTS[lead].name}, the lead for a standing objective the owner wrote once. The team works it as a series of goals, one at a time; each goal is one milestone that the team plans into at most ${d.cfg.goalMaxTasks} small steps (about two or three reviewed draft pull requests), and every pull request waits for the owner's merge. Read the objective, the standing brief and the records of the goals already finished, then either say the objective is met, or write the single next goal: the most valuable milestone that builds on what is merged now. Name the repository in the goal title or description (for example "City: ..."), and name any spec file it follows by its path (for example docs/office-layout-spec.md). Don't repeat a milestone a record shows done; if a record shows a goal fell short, the next goal may finish that part. ${left} goal(s) remain under this objective's cap.\n\nRoster (the agents that can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only. Only if every objective acceptance criterion is actually met (blocked or exhausted work is not done):\n{"status":"done","summary":"report for the owner: what was built, with links, open risks and decisions only the owner can make"}\nOtherwise:\n{"status":"next","summary":"why this milestone is next","goal":{"title":"short imperative title, one line","description":"what this milestone delivers, what is out of scope, and how the owner will know it is done"}}`;
+  return `You are ${AGENTS[lead].name}, the lead for a standing objective the owner wrote once. The team works it as a series of goals, one at a time; each goal is one milestone that the team plans into at most ${d.cfg.goalMaxTasks} small steps (about two or three reviewed draft pull requests), and every pull request waits for the owner's merge. Read the objective, the standing brief and the records of the goals already finished, then either say the objective is met, or write the single next goal: the most valuable milestone that builds on what is merged now. Name the repository in the goal title or description (for example "City: ..."), and name any spec file it follows by its path (for example docs/office-layout-spec.md). Don't repeat a milestone a record shows done; if a record shows a goal fell short, the next goal may finish that part. ${left} goal(s) remain under this objective's cap.\n\nRoster (the agents that can work right now):\n${rosterFor(d)}\n\n${RULES}\n\nReply with JSON only. Only if at least one linked completed goal has current verified completion evidence AND every objective acceptance criterion is actually met (blocked, skipped or exhausted work is not done). If there is no verified completed goal, propose a bounded verification milestone instead of declaring completion:\n{"status":"done","summary":"report for the owner: what was built, with links, open risks and decisions only the owner can make"}\nOtherwise:\n{"status":"next","summary":"why this milestone is next","goal":{"title":"short imperative title, one line","description":"what this milestone delivers, what is out of scope, and how the owner will know it is done"}}`;
 }
 
 /**
@@ -632,6 +632,11 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     return;
   }
   if (next.kind === "done") {
+    // A model's declaration alone cannot close an objective without a verified milestone.
+    if (verified.size === 0) {
+      report.waiting.push(`${obj.identifier}: objective completion refused: no current verified completed goal; a verification milestone is required`);
+      return;
+    }
     await d.store.comment(obj.id, `${OBJECTIVE_DONE_MARKER} (${AGENTS[lead].name})\n\n${next.summary}`);
     await d.store.setState(obj.id, d.cfg.linearTeamKey, "completed");
     report.reconciled.push(obj.identifier);
