@@ -686,8 +686,18 @@ async function startGoalRun(d: Deps, goal: Issue, agent: AgentKey, messages: Cha
 async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], results: string[], report: TickReport): Promise<void> {
   const digest = evidenceDigest(goal, lead, steps, results);
   const comments = await d.store.getComments(goal.id);
-  const posted = (body: unknown) => summaryMatches(body, digest) || pausedMatches(body, digest);
-  if (comments.some((c) => posted(c?.body))) {
+  // A closing receipt can survive an interrupted status write, but can also predate an owner reopening.
+  // Without a durable state-transition receipt, neither condition authorizes automatic closure.
+  const closing = comments.filter(c => summaryMatches(c?.body, digest));
+  if (closing.length) {
+    const verify = verifierFor(d.cfg.provenanceSecret, goal.id);
+    const authenticated = !!verify && closing.some(c => verify("result", c.body));
+    report.waiting.push(authenticated
+      ? `${goal.identifier}: goal completion state unconfirmed or reopened; matching authenticated receipt exists; owner must verify current state (no replay)`
+      : `${goal.identifier}: goal completion evidence untrusted; owner must verify current state (no replay)`);
+    return;
+  }
+  if (comments.some(c => pausedMatches(c?.body, digest))) {
     report.waiting.push(`${goal.identifier}: goal is paused for the owner (nothing changed since its last review)`);
     return;
   }
