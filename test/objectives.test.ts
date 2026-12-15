@@ -369,3 +369,29 @@ test("ARN-275: an objective cannot apply any lead outcome after Stop changes dur
     }
   }
 });
+
+test("ARN-277: objective completion requires at least one current verified completed goal", async () => {
+  for (const skipped of [false, true]) {
+    const store = new MemoryStore();
+    const obj = store.add({ ...OBJ, stateType: "started" });
+    if (skipped) store.add({ title: "[Goal] skipped milestone", description: goalDescription(obj, "Skipped by owner."), stateType: "duplicate" });
+    const initialGoals = store.goals().length;
+    const seen: ChatMessage[][] = [];
+    const env = { ACP_PROVENANCE_SECRET: SECRET };
+    const held = await tick(deps(store, { claude: scripted([JSON.stringify({ status: "done", summary: "Everything is built." })], seen) }, env));
+    assert.equal(seen.length, 1);
+    assert.match(seen[0]![0]!.content, /bounded verification milestone/);
+    assert.equal(store.state(obj.id), "started");
+    assert.equal(store.goals().length, initialGoals);
+    assert.ok(!store.bodies(obj.id).some(b => b.startsWith(OBJECTIVE_DONE_MARKER)));
+    assert.equal(store.bodies(obj.id).filter(b => b.startsWith(OBJECTIVE_RUN_MARKER)).length, 1);
+    assert.ok(held.waiting.some(w => w.includes(obj.identifier) && w.includes("no current verified completed goal")));
+    assert.ok(!held.reconciled.includes(obj.identifier));
+    const retry = await tick(deps(store, { claude: scripted([next("City: verify existing milestone")], seen) }, env));
+    assert.equal(seen.length, 2);
+    assert.equal(store.goals().length, initialGoals + 1);
+    assert.equal(store.state(obj.id), "started");
+    assert.ok(retry.planned.some(p => p.startsWith(obj.identifier)));
+    assert.equal(store.bodies(obj.id).filter(b => b.startsWith(OBJECTIVE_RUN_MARKER)).length, 2);
+  }
+});
