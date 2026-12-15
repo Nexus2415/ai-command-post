@@ -686,8 +686,13 @@ async function startGoalRun(d: Deps, goal: Issue, agent: AgentKey, messages: Cha
 async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], results: string[], report: TickReport): Promise<void> {
   const digest = evidenceDigest(goal, lead, steps, results);
   const comments = await d.store.getComments(goal.id);
-  const posted = (body: unknown) => summaryMatches(body, digest) || pausedMatches(body, digest);
-  if (comments.some((c) => posted(c?.body))) {
+  // A closing report can precede a failed state write, or the owner may have reopened the goal.
+  // Neither case authorizes an automatic status change or another paid review of the same evidence.
+  if (comments.some((c) => summaryMatches(c?.body, digest))) {
+    report.waiting.push(`${goal.identifier}: closing report exists but goal is open; owner must reconcile state (interrupted write or intentional reopening)`);
+    return;
+  }
+  if (comments.some((c) => pausedMatches(c?.body, digest))) {
     report.waiting.push(`${goal.identifier}: goal is paused for the owner (nothing changed since its last review)`);
     return;
   }
