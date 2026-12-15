@@ -8,7 +8,7 @@ import type { Issue, StateType, TaskStore } from "../src/linear.ts";
 import { goalDescription, isObjective, nextStepFrom, OBJECTIVE_DONE_MARKER, OBJECTIVE_PAUSED_MARKER, OBJECTIVE_RUN_MARKER, objectiveOf } from "../src/objectives.ts";
 import { evidenceDigest, RECONCILED_MARKER, tick, type Deps } from "../src/orchestrator.ts";
 import type { ChatMessage, ModelClient } from "../src/providers.ts";
-import { STOPPED } from "../src/stop-switch.ts";
+import { STOPPED, UNREADABLE } from "../src/stop-switch.ts";
 import { signComment } from "../src/provenance.ts";
 import { prPath } from "../src/tools.ts";
 
@@ -322,5 +322,50 @@ test("Cortex objective inheritance rejects missing, mismatched, inactive or forg
     await tick(d);
     assert.equal(seen.length,1,fault);
     assert.doesNotMatch(seen[0]![1]!.content,/Curated public knowledge|Cortex: no current/,fault);
+  }
+});
+
+test("ARN-275: an objective cannot apply any lead outcome after Stop changes during the model call", async () => {
+  const outcomes = [
+    JSON.stringify({ status: "done", summary: "All rooms built." }),
+    next("City: another room"),
+    "not a usable reply",
+  ];
+  for (const failure of ["stopped", "unreadable"] as const) {
+    for (const outcome of outcomes) {
+      const store = new MemoryStore();
+      const obj = store.add({ ...OBJ, stateType: "started" });
+      const goal = store.add({ title: "[Goal] floorplan", description: goalDescription(obj, "Floorplan."), stateType: "completed" });
+      await completedEvidence(store, goal, "Floorplan merged.", SECRET);
+      let interrupted = false;
+      let calls = 0;
+      const d = deps(store, { claude: { async chat() {
+        calls++;
+        interrupted = true;
+        return { text: outcome, inputTokens: 100, outputTokens: 50 };
+      } } }, { ACP_PROVENANCE_SECRET: SECRET });
+      d.halt = async () => {
+        if (!interrupted) return null;
+        if (failure === "unreadable") throw new Error("synthetic stop read failure");
+        return STOPPED;
+      };
+      const held = await tick(d);
+      assert.equal(calls, 1);
+      assert.equal(store.state(obj.id), "started");
+      assert.equal(store.goals().length, 1);
+      assert.equal(store.bodies(obj.id).filter(b => b.startsWith(OBJECTIVE_DONE_MARKER)).length, 0);
+      assert.equal(store.bodies(obj.id).filter(b => b.includes("could not produce a usable next goal")).length, 0);
+      assert.equal(store.bodies(obj.id).filter(b => b.startsWith(OBJECTIVE_RUN_MARKER)).length, 1, "the dispatched run still counts");
+      assert.ok(held.waiting.includes(`${obj.identifier}: ${failure === "stopped" ? STOPPED : UNREADABLE}`));
+      assert.ok(!held.reconciled.includes(obj.identifier));
+      // Once authorized again, a fresh tick can evaluate current evidence under the same cap.
+      const resumed: ChatMessage[][] = [];
+      const fresh = deps(store, { claude: scripted([JSON.stringify({ status: "done", summary: "All rooms built." })], resumed) }, { ACP_PROVENANCE_SECRET: SECRET });
+      await tick(fresh);
+      assert.equal(resumed.length, 1);
+      assert.equal(store.state(obj.id), "completed");
+      assert.equal(store.goals().length, 1);
+      assert.equal(store.bodies(obj.id).filter(b => b.startsWith(OBJECTIVE_DONE_MARKER)).length, 1);
+    }
   }
 });

@@ -619,6 +619,12 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     report.waiting.push(`${obj.identifier}: lead cannot plan the next goal (${out.blocked})`);
     return;
   }
+  // Stop may have changed while the lead was thinking. Do not publish or apply its outcome if stopped.
+  const stopAfter = await haltReason(d.halt);
+  if (stopAfter) {
+    report.waiting.push(`${obj.identifier}: ${stopAfter}`);
+    return;
+  }
   const next = nextStepFrom(extractJson(out), harmCheck);
   if (next.kind === "unusable") {
     await d.store.comment(obj.id, `**${AGENTS[lead].name} could not produce a usable next goal** (${next.why}). Raw reply:\n\n${out.slice(0, 3000)}`);
@@ -629,11 +635,6 @@ async function advanceObjective(d: Deps, obj: Issue, issues: Issue[], report: Ti
     await d.store.comment(obj.id, `${OBJECTIVE_DONE_MARKER} (${AGENTS[lead].name})\n\n${next.summary}`);
     await d.store.setState(obj.id, d.cfg.linearTeamKey, "completed");
     report.reconciled.push(obj.identifier);
-    return;
-  }
-  const stopAfter = await haltReason(d.halt);
-  if (stopAfter) {
-    report.waiting.push(`${obj.identifier}: ${stopAfter}`);
     return;
   }
   const goal = await d.store.createIssue({
