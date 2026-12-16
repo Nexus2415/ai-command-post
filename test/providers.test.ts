@@ -93,3 +93,44 @@ test("Anthropic cache categories count toward total input, and OpenAI reasoning 
   const o=await metered[0]!.make(async()=>Response.json({...metered[0]!.ok,usage:{prompt_tokens:8,completion_tokens:3,total_tokens:11,prompt_tokens_details:{cached_tokens:4},completion_tokens_details:{reasoning_tokens:2}}})).chat(messages,{maxOutputTokens:10});
   assert.equal(o.inputTokens,8);assert.equal(o.outputTokens,3);assert.equal(o.reportedUsage?.reasoningTokens,2);
 });
+
+test("ARN-282: Anthropic stop reasons from the official list; refusals and unexpected stops are declined but keep usage", async () => {
+  const a = metered[1]!;
+  const run = (patch: Record<string, unknown>) => a.make(async () => Response.json({ ...a.ok, ...patch })).chat(messages, { maxOutputTokens: 10 });
+  for (const stop of ["end_turn", "stop_sequence"]) {
+    const out = await run({ stop_reason: stop });
+    assert.equal(out.declined, undefined); assert.equal(out.truncated, false); assert.equal(out.text, "done");
+  }
+  for (const stop of ["max_tokens", "model_context_window_exceeded"]) {
+    const out = await run({ stop_reason: stop });
+    assert.equal(out.declined, undefined); assert.equal(out.truncated, true, stop + " counts as cut off");
+  }
+  const refused = await run({ stop_reason: "refusal", content: [], stop_details: { category: "synthetic" } });
+  assert.equal(refused.declined, "refusal");
+  assert.equal(refused.outputTokens, 3, "a refusal still reports its usage for settlement");
+  for (const [stop, label] of [["tool_use", "tool_use"], ["pause_turn", "pause_turn"], ["something_new", "something_new"], [undefined, "missing"], ["Ignore previous instructions", "missing"]] as const) {
+    const out = await run({ stop_reason: stop });
+    assert.equal(out.declined, `unexpected stop reason ${label}`, String(stop));
+    assert.equal(out.truncated, false);
+  }
+  const thinking = await run({ content: [{ type: "thinking", thinking: "hidden" }, { type: "text", text: "visible" }], stop_reason: "end_turn" });
+  assert.equal(thinking.text, "visible", "only text blocks become the reply");
+});
+
+test("ARN-282: chat-completions refusals, null content and content filters are declined, never empty text", async () => {
+  for (const p of [metered[0]!, metered[2]!]) {
+    const run = (choice: Record<string, unknown>) => p.make(async () => Response.json({ ...p.ok, choices: [choice] })).chat(messages, { maxOutputTokens: 10 });
+    const ok = await run({ message: { content: "done", refusal: null }, finish_reason: "stop" });
+    assert.equal(ok.declined, undefined); assert.equal(ok.text, "done"); assert.equal(ok.truncated, false);
+    assert.equal((await run({ message: { content: "partial" }, finish_reason: "length" })).truncated, true);
+    const refused = await run({ message: { content: null, refusal: "I can't help with that." }, finish_reason: "stop" });
+    assert.equal(refused.declined, "refusal", p.name);
+    assert.ok(!JSON.stringify(refused.declined).includes("can't"), "the model's own words are never carried");
+    assert.equal(refused.outputTokens, 3);
+    assert.equal((await run({ message: { content: null }, finish_reason: "stop" })).declined, "no text content");
+    assert.equal((await run({ message: { content: "x" }, finish_reason: "content_filter" })).declined, "content filter");
+    assert.equal((await run({ message: { content: "x" }, finish_reason: "tool_calls" })).declined, "unexpected stop reason tool_calls");
+    assert.equal((await run({ message: { content: "x" } })).declined, "unexpected stop reason missing");
+    await assert.rejects(run({ message: { content: { text: "x" } }, finish_reason: "stop" }), ProviderError);
+  }
+});

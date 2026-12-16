@@ -33,6 +33,12 @@ export interface ChatResult {
   outputTokens: number;
   /** True when the provider stopped because the reply hit the output-token limit, so the text is cut off. */
   truncated?: boolean;
+  /**
+   * ARN-282: the provider answered (and reported usage, which is still settled) but gave no usable reply: a refusal,
+   * a content filter, or a stop the engine never asks for. A short fixed classification, never provider or model text.
+   * The caller must not use `text` when this is set.
+   */
+  declined?: string;
 }
 
 export interface ModelClient {
@@ -141,6 +147,18 @@ function anthropicCached(system: string, rest: ChatMessage[]): { system?: unknow
   return { ...(system ? { system: [{ type: "text", text: system, cache_control: CACHE }] } : {}), messages };
 }
 
+// ARN-282: stop and finish reasons from the providers' own API references (checked 2026-12-16). The engine sends no
+// tools, so a tool or server-tool stop is unexpected. An unknown or missing value fails closed instead of passing as text.
+const ANTHROPIC_STOPS: Record<string, "ok" | "truncated"> = { end_turn: "ok", stop_sequence: "ok", max_tokens: "truncated", model_context_window_exceeded: "truncated" };
+const CHAT_FINISHES: Record<string, "ok" | "truncated"> = { stop: "ok", length: "truncated" };
+const reasonLabel = (value: unknown): string => typeof value === "string" && /^[a-z_]{1,40}$/.test(value) ? value : "missing";
+function stopOutcome(table: Record<string, "ok" | "truncated">, value: unknown, declinedAs: Record<string, string>): { truncated: boolean; declined?: string } {
+  const key = typeof value === "string" ? value : "";
+  if (Object.hasOwn(declinedAs, key)) return { truncated: false, declined: declinedAs[key]! };
+  if (!Object.hasOwn(table, key)) return { truncated: false, declined: `unexpected stop reason ${reasonLabel(value)}` };
+  return { truncated: table[key] === "truncated" };
+}
+
 function splitSystem(messages: ChatMessage[]): { system: string; rest: ChatMessage[] } {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   return { system, rest: messages.filter((m) => m.role !== "system") };
@@ -160,9 +178,10 @@ export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch)
         { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
         { model, max_tokens: maxOutputTokens, ...body },
       );
-      const text = (j.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
       const reportedUsage = observedUsage("anthropic", model, j, maxOutputTokens);
-      return { text, inputTokens: reportedUsage.totalInputTokens, outputTokens: reportedUsage.outputTokens, reportedUsage, truncated: j.stop_reason === "max_tokens" };
+      const text = (Array.isArray(j.content) ? j.content : []).filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("");
+      const outcome = stopOutcome(ANTHROPIC_STOPS, j.stop_reason, { refusal: "refusal" });
+      return { text, inputTokens: reportedUsage.totalInputTokens, outputTokens: reportedUsage.outputTokens, reportedUsage, truncated: outcome.truncated, ...(outcome.declined ? { declined: outcome.declined } : {}) };
     },
   };
 }
@@ -174,9 +193,17 @@ export function chatCompletionsClient(provider: string, baseUrl: string, apiKey:
       const body: Record<string, unknown> = { model, messages: messages.map(chatCompletionsMessage) };
       body[provider === "openai" ? "max_completion_tokens" : "max_tokens"] = maxOutputTokens;
       const j = await postJson(f, provider, `${baseUrl}/chat/completions`, { authorization: `Bearer ${apiKey}` }, body);
-      const text = j.choices?.[0]?.message?.content ?? "";
-      if (typeof text !== "string") throw new ProviderError(provider, 200, "Invalid response text");
       const reportedUsage = observedUsage(provider, model, j, maxOutputTokens);
+      const choice = j.choices?.[0];
+      const content = choice?.message?.content;
+      if (content != null && typeof content !== "string") throw new ProviderError(provider, 200, "Invalid response text");
+      const refusal = choice?.message?.refusal;
+      const outcome = typeof refusal === "string" && refusal.trim()
+        ? { truncated: false, declined: "refusal" }
+        : content == null
+          ? { truncated: false, declined: "no text content" }
+          : stopOutcome(CHAT_FINISHES, choice?.finish_reason, { content_filter: "content filter" });
+      const text: string = content ?? "";
       const citations: string[] = Array.isArray(j.citations) ? j.citations : [];
       const withCites = citations.length ? `${text}\n\nSources:\n${citations.map((c) => `- ${c}`).join("\n")}` : text;
       return {
@@ -184,7 +211,8 @@ export function chatCompletionsClient(provider: string, baseUrl: string, apiKey:
         inputTokens: reportedUsage.totalInputTokens,
         outputTokens: reportedUsage.outputTokens,
         reportedUsage,
-        truncated: j.choices?.[0]?.finish_reason === "length",
+        truncated: outcome.truncated,
+        ...(outcome.declined ? { declined: outcome.declined } : {}),
       };
     },
   };

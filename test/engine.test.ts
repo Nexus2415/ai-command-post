@@ -1045,3 +1045,23 @@ test("ARN-279: command reconciliation holds outcome writes when Stop changes dur
     }
   }
 });
+
+test("ARN-282: a declined provider reply is settled, closes the task blocked with a fixed reason, and is never replayed", async () => {
+  const store = new MemoryStore();
+  const task = store.add({ title: "[ChatGPT] Write a synthetic note", description: "note" });
+  let calls = 0;
+  const chatgpt: ModelClient = {
+    async chat() {
+      calls += 1;
+      return { text: "", inputTokens: 8, outputTokens: 3, declined: "refusal",
+        reportedUsage: { provider: "openai", requestedModel: "m", reportedModel: "m", responseId: "r1", totalInputTokens: 8, outputTokens: 3, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null } };
+    },
+  };
+  const d = deps(store, { chatgpt });
+  await tick(d);
+  await tick(d);
+  assert.equal(calls, 1, "no replay of a declined call");
+  const bodies = (store.comments.get(task.id) ?? []).map((c) => c.body);
+  assert.ok(bodies.some((b) => b.startsWith(RESULT_MARKER) && b.includes("gave no usable reply (refusal)") && b.includes("not retrying automatically")), bodies.join("\n---\n"));
+  assert.notEqual(store.issues.find((i) => i.id === task.id)!.stateType, "completed", "a declined reply never completes the task");
+});
