@@ -1,0 +1,33 @@
+# ARN-12 A07: provider adapter qualification (fake responses only)
+
+Checked 2026-12-16 against each provider's official documentation. No API key was used and no live call was made.
+
+## Sources read
+
+- Anthropic: Messages API, "Stop reasons and fallback" (platform.claude.com/docs/en/api/handling-stop-reasons).
+- OpenAI: chat completion object and create method (developers.openai.com/api/reference/resources/chat/subresources/completions).
+- Perplexity: "Migrate from Sonar" and the Agent API reference for `POST /v1/agent` (docs.perplexity.ai).
+
+## What changed in `src/providers.ts`
+
+| Gap found | Before | After |
+|---|---|---|
+| Lost response (timeout, dropped connection, refused redirect, body cut half way) | Raw `fetch` error | `ProviderError` status 0 saying the outcome is unknown and may have been billed. Still one request per admission; the reservation stays (callModel). |
+| Anthropic `stop_reason: "refusal"` (arrives as HTTP 200) | Read as a finished, possibly empty answer | Fails closed as a refusal |
+| Anthropic `model_context_window_exceeded` | Not marked as cut off | `truncated: true`, same as `max_tokens` |
+| Anthropic unknown or missing stop reason, or a body that is not `type: "message"`, `role: "assistant"` | Accepted | Fails closed |
+| OpenAI `message.refusal` with `content: null` | Became an empty reply | Fails closed as a refusal |
+| OpenAI `finish_reason: "content_filter"`, `"tool_calls"`, `"function_call"`, missing | Accepted | Fails closed (the engine sends no tools) |
+| OpenAI missing `choices` or non-string `content` | Became an empty reply | Fails closed |
+| Perplexity endpoint | `POST https://api.perplexity.ai/chat/completions`, whose support Perplexity ended on 2026-09-27 | `POST https://api.perplexity.ai/v1/agent` with `model` (`sonar` is sent as `perplexity/sonar`), `input`, `instructions`, `max_output_tokens`, `tools: [web_search]`, `store: false`, `max_steps: 3` |
+| Perplexity response | `choices`, `citations` | `status` must be `completed` (`incomplete` = cut off), `error` must be null, text from `output_text` parts, sources from `search_results` items (http/https only, deduplicated, at most 10), usage `input_tokens` / `output_tokens` / `total_tokens` with the same bounds and consistency checks as the others, optional `cost.total_cost` kept as `reportedCostUsd` |
+
+Unchanged on purpose: `redirect: "error"`, the 120-second timeout, no hidden retry for metered providers, and the existing usage bounds.
+
+## Not verified, and decisions for the owner
+
+1. **Perplexity rates in `src/budget.ts` are out of date.** The docs list `perplexity/sonar` at $0.25 input and $2.50 output per million tokens, with search calls billed as tool calls (the sample shows $0.0025 for one search). The ledger still prices $1 / $1 per million plus $0.012 per request, which under-reserves output. Changing rates touches the spend path, so it is left for an owner-approved tariff update (B01). `reportedCostUsd` is recorded but not yet used by settlement.
+2. **Agent API details the docs leave open:** whether `input_tokens` already includes cache reads, whether a string `content` is accepted on input messages, and the reason behind `status: "incomplete"`. These are read as the OpenAI Responses shape does. They need one live call once a key and spend are approved.
+3. **OpenAI comparator model.** The engine default is still `gpt-5-mini`. Perplexity's model list shows `openai/gpt-5.6-sol`; the direct OpenAI id and tariff for "Sol" need confirming before B04.
+4. **Workspace chat (`api/_lib/workspace-models.js`) still calls Perplexity's old chat completions path.** It is a separate surface from the engine and is left for its own change.
+5. Perplexity's separate Search API (`POST /search`) is not used by the engine; research goes through Firecrawl.

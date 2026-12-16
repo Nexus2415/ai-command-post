@@ -139,7 +139,7 @@ test("reviewFacts reads head, files and settled checks; only allowed repositorie
 
 test("Anthropic: the system prompt and only the newest message carry a cache breakpoint; the prefix has no per-call data", async () => {
   const bodies: any[] = [];
-  const f = (async (_u: string, init: any) => { bodies.push(JSON.parse(init.body)); return Response.json({ id: "msg_1", model: MODEL, content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, cache_read_input_tokens: 900, cache_creation_input_tokens: 50, output_tokens: 5 } }); }) as typeof fetch;
+  const f = (async (_u: string, init: any) => { bodies.push(JSON.parse(init.body)); return Response.json({ id: "msg_1", type: "message", role: "assistant", stop_reason: "end_turn", model: MODEL, content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, cache_read_input_tokens: 900, cache_creation_input_tokens: 50, output_tokens: 5 } }); }) as typeof fetch;
   const c = anthropicClient("k", MODEL, f);
   const convo = [{ role: "system" as const, content: "rules" }, { role: "user" as const, content: "task" }, { role: "assistant" as const, content: "tool call" }, { role: "user" as const, content: "tool result" }];
   const r = await c.chat(convo, { maxOutputTokens: 100 });
