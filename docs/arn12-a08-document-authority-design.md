@@ -1,6 +1,6 @@
 # ARN-12 A08, slice 2: document authority on the live path (design for review)
 
-Status: proposal. No code yet. A08 asks to wire private document goals "to real existing durable grant/claim/broker
+Status: reviewed by Codex on #233 (two findings, both accepted below). No code yet. A08 asks to wire private document goals "to real existing durable grant/claim/broker
 after reviewed design" and to test atomic stop, revoke, expiry and fence. This note is that design, for one
 independent review before any code. Visual goal authority is out of scope (A04, merged in #152).
 
@@ -31,25 +31,29 @@ independent review before any code. Visual goal authority is out of scope (A04, 
 
 ## Proposal (source only, no schema)
 
-Give the live capability a small grant, checked in code right before each upload and each read-back, in this order,
-and fail closed on any read error:
+Give the live capability a small grant, checked in code at three boundaries, right before the upload, right before
+attaching the uploaded file, and right before each read-back, in this order, and fail closed on any read error:
 
 1. Stop everything is clear (exists).
-2. **Fence:** with a claim store configured, this run's row still holds the task (a read of `acp_claims` by issue id
-   and run id; new read-only `holds(issueId)` on `ClaimStore`). With no claim store, Linear-only behaviour is unchanged
-   and the result says so.
+2. **Fence:** this run's row still holds the task (a read of `acp_claims` by issue id and run id; new read-only
+   `holds(issueId)` on `ClaimStore`). With no claim store, document writes are refused: the live CLI already requires
+   the same database pair for the Stop switch, so this turns off no supported configuration (review answer).
 3. **Revoke:** the task, re-read from Linear, is still open (not completed or canceled) and still asks for the same
    file format.
 4. **Expiry:** the grant ends at the run's start plus the job limit (25 minutes); after that, refuse.
 
-A refused upload writes nothing and the task ends blocked with a fixed reason, like a missing receipt today. A
-refused read-back means no completion. No new tables, roles, settings or spend; the SQL storage and broker stay
+**Lost authority is its own outcome** (review finding): it is not a missing document. The capability records why it
+refused, and the worker's finalization in `src/orchestrator.ts` then ends without a result comment and without
+changing the task's state, so it can never overwrite the owner's completed task or touch a task another run now holds.
+A refused read-back means no completion. No new tables, roles, settings or spend; the SQL storage and broker stay
 unwired until the owner approves their rollout (B02).
 
 ## Tests (fake Linear, fake claim store)
 
-- Upload and read-back refused when: Stop turns on; the claim moved to another run; the claim store can't be read;
-  the task was canceled or completed mid-run; its format label changed; the grant expired.
+- Upload, attach and read-back each refused when: Stop turns on; the claim moved to another run; the claim store
+  can't be read; the task was canceled or completed mid-run; its format label changed; the grant expired. Revocation
+  and expiry are also tested while the upload is in flight: nothing is attached afterwards.
+- On lost authority the task keeps the owner's state and gets no result comment.
 - Nothing is uploaded on any refusal; a refusal never counts as done; a retry with identical content still reuses the
   existing attachment.
 - Without a claim store, today's tests keep passing unchanged.
@@ -57,10 +61,11 @@ unwired until the owner approves their rollout (B02).
 ## Files it would touch
 
 `src/document-linear.ts` (grant checks), `src/claims.ts` (read-only `holds`), `src/cli.ts` (pass the claim store,
-run start and a task re-read), and new tests. Not `src/orchestrator.ts`, to stay clear of open PRs #227 and #230.
+run start and a task re-read), the worker's finalization in `src/orchestrator.ts`, and new tests. The orchestrator
+change sits in `work()`, which open PRs #227 and #230 also change, so it is built after those land to avoid
+conflicting edits.
 
-## Questions for review
+## Review answers (Codex on #233)
 
-1. Is a re-read of the task from Linear before each upload acceptable cost (one extra read per document write)?
-2. Should "no claim store" refuse document writes instead of keeping today's Linear-only behaviour? Refusing would turn
-   off documents in any run without the workspace database.
+1. A fresh task read is justified; budget one at each of the three boundaries (upload, attach, read-back).
+2. Refuse document writes without a claim store.
