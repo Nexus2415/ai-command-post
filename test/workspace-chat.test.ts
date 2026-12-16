@@ -42,7 +42,9 @@ async function thread(call: any, model = "claude") {
 test("chat rates match the engine's, except Gemini, which chat meters at paid prices", () => {
   const { gemini, ...rest } = RATES;
   const { gemini: engineGemini, ...engineRest } = DEFAULT_RATES;
-  assert.deepEqual(rest, engineRest);
+  // Cache prices (ARN-172) are engine settlement detail; chat meters every input token at the full price.
+  const tokenPrices = Object.fromEntries(Object.entries(engineRest).map(([k, { cacheReadPerM: _r, cacheWritePerM: _w, ...v }]) => [k, v]));
+  assert.deepEqual(rest, tokenPrices);
   assert.deepEqual(gemini, { inputPerM: 0.3, outputPerM: 2.5, freeTier: false });
   assert.ok(gemini.inputPerM >= engineGemini.inputPerM && gemini.outputPerM >= engineGemini.outputPerM);
 });

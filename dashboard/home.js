@@ -4,6 +4,16 @@
   const $ = (id) => document.getElementById(id);
   const W = window.ACPWork, S = window.ACPSession;
   $("hHello").textContent = W.greeting(new Date().getHours(), S.displayName());
+  // Objective and Goal open Assign work with that button chosen and your words in the box. Nothing is sent yet.
+  ["askObjective", "askGoal"].forEach((id) => {
+    const a = $(id);
+    if (a) a.addEventListener("click", (e) => {
+      const t = $("askText").value.trim();
+      if (!t) return;
+      e.preventDefault();
+      location.assign(a.getAttribute("href") + "&text=" + encodeURIComponent(t));
+    });
+  });
   // The ask box opens Command with your words in the question box. Nothing is sent to any AI until you press send there.
   $("askForm").addEventListener("submit", (e) => {
     e.preventDefault();

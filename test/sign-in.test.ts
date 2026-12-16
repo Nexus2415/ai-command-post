@@ -100,11 +100,11 @@ test("sign-in needs a same-site request, and sign out clears the cookie", async 
 const read = (f: string) => readFileSync(new URL(`../dashboard/${f}`, import.meta.url), "utf8");
 const PAGES = ["home.html", "workspace.html", "tasks.html", "settings.html", "index.html", "command.html", "tools.html"];
 
-test("every page shares one menu: Home, Command, Tasks, Settings", () => {
+test("every page shares one menu: Chat, Work, City, Settings", () => {
   for (const p of PAGES) {
     const html = read(p);
     const nav = html.match(/<nav class="nexia-nav"[^]*?<\/nav>/)?.[0] ?? "";
-    assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]), ["/home.html", "/workspace.html", "/tasks.html", "/settings.html"], p);
+    assert.deepEqual([...nav.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]), ["/workspace.html", "/tasks.html", "https://arnexyia-city.vercel.app/", "/settings.html"], p);
     assert.equal((nav.match(/aria-current="page"/g) || []).length, 1, p);
     assert.match(html, /<script src="session\.js"><\/script>/, p);
     assert.match(html, /<link rel="stylesheet" href="nexia\.css">/, p);
@@ -127,7 +127,7 @@ test("after sign-in you only ever go back to a page on this site", () => {
   vm.runInNewContext(read("session.js"), ctx);
   const next = ctx.ACPSession.safeNext;
   assert.equal(next("/tasks.html?tab=review"), "/tasks.html?tab=review");
-  for (const bad of ["https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "", null, "/a b"]) assert.equal(next(bad), "/home.html", String(bad));
+  for (const bad of ["https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "", null, "/a b"]) assert.equal(next(bad), "/workspace.html", String(bad));
 });
 
 test("Home and Tasks count work the same way Linear lanes are defined", () => {

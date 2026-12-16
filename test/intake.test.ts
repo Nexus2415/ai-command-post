@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handle, commandLead, issueIdFor, TEAM_ID, PROJECT_ID, COMMAND_MARKER } from "../api/intake.js";
+import { handle, commandLead, issueIdFor, TEAM_ID, PROJECT_ID, COMMAND_MARKER, GOAL_LIMITS } from "../api/intake.js";
 import { COMMAND_MARKER as ENGINE_MARKER } from "../src/orchestrator.ts";
 
 const base = { ACP_SITE_PASSWORD: "pw", LINEAR_API_KEY: "lin" };
@@ -168,4 +168,106 @@ test("ARN-76: questions still work with no lead configured and stay read-only", 
 test("ARN-76: an explicitly authorized lead files the command under that lead, case-insensitively", () => {
   assert.equal(commandLead({ ACP_DEFAULT_LEAD: " ChatGPT ", ACP_INTAKE_ALLOWED_LEADS: "claude, CHATGPT" }), "chatgpt");
   assert.equal(commandLead({ ACP_DEFAULT_LEAD: "perplexity", ACP_INTAKE_ALLOWED_LEADS: "perplexity" }), "perplexity");
+});
+
+test("a goal from the site becomes a [Goal] issue with the server's limits, ready for the planner", async () => {
+  const { f, calls } = fakeLinear(created);
+  const r = await handle(req({ intent: "goal", text: "[Engineer] City home page shows the four sections\nUse the squadron data.", idempotencyKey: KEY }), env, f, now);
+  assert.equal(r.status, 201);
+  assert.equal((r.body as any).intent, "goal");
+  const input = calls[0]!.vars.input;
+  assert.equal(input.title, "[Goal] City home page shows the four sections", "owner's bracket prefix dropped, one [Goal] prefix");
+  assert.equal(input.teamId, TEAM_ID);
+  assert.equal(input.projectId, PROJECT_ID);
+  for (const l of GOAL_LIMITS) assert.ok(input.description.includes(l), "every limit is written in");
+  assert.ok(input.description.includes("Use the squadron data."));
+  assert.ok(!input.description.includes(COMMAND_MARKER), "a goal is not a plain command");
+  const { isGoal } = await import("../src/goals.ts");
+  assert.equal(isGoal({ title: input.title, parentId: null }), true, "the engine's planner recognizes it");
+});
+
+test("a goal can't smuggle the command marker and needs an authorized lead like a command", async () => {
+  const { f, calls } = fakeLinear(created);
+  await handle(req({ intent: "goal", text: `Do it ${COMMAND_MARKER}`, idempotencyKey: KEY }), env, f, now);
+  assert.ok(!calls[0]!.vars.input.description.includes(COMMAND_MARKER));
+  const paused = await handle(req({ intent: "goal", text: "Do it", idempotencyKey: KEY }), base, f, now);
+  assert.equal(paused.status, 503);
+  assert.equal(calls.length, 1, "nothing filed without a lead");
+  const empty = await handle(req({ intent: "goal", text: "  ", idempotencyKey: KEY }), env, f, now);
+  assert.equal(empty.status, 400);
+});
+
+test("an objective from the site becomes an [Objective] issue the engine recognizes, never a command or a goal", async () => {
+  const { f, calls } = fakeLinear(created);
+  const r = await handle(req({ intent: "objective", text: `[Goal] Build City's office view\nFollow docs/office-layout-spec.md ${COMMAND_MARKER}`, idempotencyKey: KEY }), env, f, now);
+  assert.equal(r.status, 201);
+  const input = calls[0]!.vars.input;
+  assert.equal(input.title, "[Objective] Build City's office view");
+  assert.ok(input.description.includes("docs/office-layout-spec.md"));
+  assert.ok(!input.description.includes(COMMAND_MARKER), "an objective can't smuggle the command marker");
+  assert.match(input.description, /series of goals, one at a time/);
+  const { isObjective } = await import("../src/objectives.ts");
+  const { isGoal } = await import("../src/goals.ts");
+  assert.equal(isObjective({ title: input.title, parentId: null }), true);
+  assert.equal(isGoal({ title: input.title, parentId: null }), false);
+  const paused = await handle(req({ intent: "objective", text: "Do it", idempotencyKey: KEY }), base, f, now);
+  assert.equal(paused.status, 503, "needs an authorized lead like a goal");
+});
+
+// Goal reference pictures (ARN-164): stored in Linear first, then linked in the goal; refused anywhere else.
+const JPG64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).toString("base64");
+function linearWithUploads(putStatus = 200) {
+  const gqlCalls: { query: string; vars: any }[] = [];
+  const puts: { url: string; headers: Headers; bytes: number }[] = [];
+  let n = 0;
+  const f = (async (url: string, init: any) => {
+    if (init.method === "PUT") { puts.push({ url, headers: new Headers(init.headers), bytes: init.body.length }); return new Response("", { status: putStatus }); }
+    const { query, variables } = JSON.parse(init.body);
+    gqlCalls.push({ query, vars: variables });
+    if (query.includes("fileUpload")) {
+      n++;
+      return new Response(JSON.stringify({ data: { fileUpload: { success: true, uploadFile: { uploadUrl: `https://storage.example/put/${n}`, assetUrl: `https://uploads.linear.app/org/pic/${n}`, headers: [{ key: "x-goog-meta", value: "1" }] } } } }), { status: 200 });
+    }
+    return new Response(JSON.stringify(created(query)), { status: 200 });
+  }) as typeof fetch;
+  return { f, gqlCalls, puts };
+}
+
+test("a goal with pictures: each is checked, stored in Linear, and linked in the goal", async () => {
+  const { f, gqlCalls, puts } = linearWithUploads();
+  const r = await handle(req(JSON.stringify({ intent: "goal", text: "Build a page like this", idempotencyKey: KEY, images: [{ data: JPG64 }, { data: JPG64 }] })), env, f, now);
+  assert.equal(r.status, 201);
+  assert.equal(puts.length, 2);
+  assert.equal(puts[0]!.headers.get("content-type"), "image/jpeg");
+  assert.equal(puts[0]!.headers.get("x-goog-meta"), "1", "Linear's upload headers are passed on");
+  const upload = gqlCalls.find((c) => c.query.includes("fileUpload"))!;
+  assert.deepEqual(upload.vars, { contentType: "image/jpeg", filename: "goal-reference-1.jpeg", size: 7 });
+  const issue = gqlCalls.find((c) => c.query.includes("issueCreate"))!.vars.input;
+  assert.match(issue.description, /## Reference pictures from the owner\n\n!\[reference 1\]\(https:\/\/uploads\.linear\.app\/org\/pic\/1\)\n!\[reference 2\]\(https:\/\/uploads\.linear\.app\/org\/pic\/2\)/);
+});
+
+test("pictures: refused on commands, more than two, non-images, too big; a failed upload files nothing", async () => {
+  for (const [body, why] of [
+    [{ intent: "command", text: "x", idempotencyKey: KEY, images: [{ data: JPG64 }] }, /only be added to a goal/],
+    [{ intent: "goal", text: "x", idempotencyKey: KEY, images: [{ data: JPG64 }, { data: JPG64 }, { data: JPG64 }] }, /At most 2/],
+    [{ intent: "goal", text: "x", idempotencyKey: KEY, images: [{ data: Buffer.from("<svg/>").toString("base64") }] }, /isn't a PNG/],
+    [{ intent: "goal", text: "x", idempotencyKey: KEY, images: [{ data: "not base64!" }] }, /missing or too large/],
+    [{ intent: "goal", text: "x", idempotencyKey: KEY, images: "x" }, /At most 2/],
+  ] as const) {
+    const { f, gqlCalls } = linearWithUploads();
+    const r = await handle(req(JSON.stringify(body)), env, f, now);
+    assert.equal(r.status, 400, JSON.stringify(body).slice(0, 80));
+    assert.match((r.body as any).error, why);
+    assert.equal(gqlCalls.length, 0, "nothing reaches Linear");
+  }
+  const big = await handle(req(JSON.stringify({ intent: "goal", text: "x", idempotencyKey: KEY, images: [{ data: "A".repeat(1_500_004) }] })), env, linearWithUploads().f, now);
+  assert.equal(big.status, 400);
+  const tooBig = await handle(req("x".repeat(9000)), env, linearWithUploads().f, now);
+  assert.equal(tooBig.status, 413, "without pictures the small limit still holds");
+
+  const failing = linearWithUploads(500);
+  const r = await handle(req(JSON.stringify({ intent: "goal", text: "x", idempotencyKey: KEY, images: [{ data: JPG64 }] })), env, failing.f, now);
+  assert.equal(r.status, 502);
+  assert.match((r.body as any).error, /Nothing was filed/);
+  assert.ok(!failing.gqlCalls.some((c) => c.query.includes("issueCreate")), "no goal without its picture");
 });

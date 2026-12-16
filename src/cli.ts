@@ -4,18 +4,22 @@
 //   node src/cli.ts tick     — run one cycle
 //   node src/cli.ts run      — run cycles every ACP_POLL_SECONDS until stopped
 
+import { linearImageFetcher } from "./reference-images.ts";
 import { AGENTS } from "./agents.ts";
-import { Budget } from "./budget.ts";
+import { Budget, LedgerCheckpoint } from "./budget.ts";
 import { loadConfig } from "./config.ts";
 import { DryRunStore, LinearStore, type TaskStore } from "./linear.ts";
-import { tick, type Deps } from "./orchestrator.ts";
-import { agentFor } from "./agents.ts";
+import { tick, workerModelFor, type Deps } from "./orchestrator.ts";
+import { appendFileSync } from "node:fs";
+import { chainFrom, shouldChain } from "./chain.ts";
 import { createTokenSource } from "./identity.ts";
 import { liveRefusal } from "./provenance.ts";
 import { buildClients } from "./providers.ts";
 import { stopSwitchFrom } from "./stop-switch.ts";
 import { claimStoreFrom } from "./claims.ts";
 import { activitySinkFrom } from "./activity.ts";
+import { memoryStoreFrom } from "./memory.ts";
+import { linearDocumentCapability, wantsDocument } from "./document-linear.ts";
 
 // The claim store and the live activity sink share one run id, so the Team map only trusts rows from the run that
 // holds a task's claim (ARN-163). Either may be missing; activity without claims is never written.
@@ -51,7 +55,7 @@ async function main() {
       remote = "unreadable";
     }
   }
-  const budget = new Budget({ capUsd: cfg.monthlyBudgetUsd, path: cfg.ledgerPath, resetMonth: cfg.ledgerResetMonth, remote });
+  const budget = new Budget({ capUsd: cfg.monthlyBudgetUsd, path: cfg.ledgerPath, resetMonth: cfg.ledgerResetMonth, remote: structuredClone(remote), settleActual: cfg.settleActualUsage });
 
   // Each AI acts on GitHub as its own app when one is set up, otherwise through the shared token.
   const tokens = createTokenSource({ apps: cfg.githubApps, sharedToken: cfg.keys.github });
@@ -60,19 +64,45 @@ async function main() {
     store,
     clients,
     budget,
+    ledgerCheckpoint: new LedgerCheckpoint({ read: () => real.readLedger(), write: (content) => real.saveLedger(content) }, remote),
     ...(halt ? { halt } : {}),
     // In a dry run nothing is really claimed, so the shared claim store isn't touched either.
     ...(cfg.dryRun ? {} : claimsAndActivity()),
+    // Shared memory between tasks (src/memory.ts): read and written only on live runs, never in a dry run.
+    ...((): Pick<Deps, "memory"> => { const m = cfg.dryRun ? undefined : memoryStoreFrom(process.env, fetch, (l) => console.log(l)); return m ? { memory: m } : {}; })(),
     log: (l) => console.log(l),
+    // Reference images the owner linked in a goal or task (src/reference-images.ts, ARN-164): Linear uploads only.
+    images: linearImageFetcher(cfg.keys.linear),
+    // Standing briefs and named docs (src/briefs.ts): read once per run with the lead's GitHub App token.
+    ...((): Pick<Deps, "repoBrief" | "repoDoc"> => {
+      const cache = new Map<string, Promise<string | null>>();
+      const readFile = (repo: string, path: string) => {
+        const key = `${repo}:${path}`;
+        if (!cache.has(key)) cache.set(key, (async () => {
+          const token = (await tokens.tokenFor(cfg.defaultLead).catch(() => undefined)) ?? cfg.keys.github;
+          if (!token) return null;
+          const r = await fetch(`https://api.github.com/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}`, {
+            headers: { accept: "application/vnd.github.raw+json", authorization: `Bearer ${token}`, "x-github-api-version": "2022-11-28" },
+            signal: AbortSignal.timeout(15_000),
+          });
+          return r.ok ? await r.text() : null;
+        })().catch(() => null));
+        return cache.get(key)!;
+      };
+      return { repoBrief: (repo) => readFile(repo, "CLAUDE.md"), repoDoc: readFile };
+    })(),
     toolEnv: (issue) => ({
       githubToken: cfg.keys.github,
       ...((): { githubAuth?: () => Promise<string | undefined> } => {
-        const agent = agentFor({ title: issue.title, labels: issue.labels, assignee: issue.assignee });
+        // Same rule as the engine's routing, so a "[Inspector] ..." task gets its model's GitHub App token.
+        const agent = workerModelFor(issue);
         return agent ? { githubAuth: () => tokens.tokenFor(agent) } : {};
       })(),
       firecrawlKey: cfg.keys.firecrawl,
       vercelToken: cfg.keys.vercel,
       dryRun: cfg.dryRun,
+      // A task that asks for a Word document or a PDF gets document.create; the file is attached to that Linear task (ARN-169).
+      ...(!cfg.dryRun && wantsDocument(issue) ? { document: linearDocumentCapability(issue, real, halt ?? undefined) } : {}),
       policy: { allowPullRequests: cfg.allowPullRequests, allowedRepos: cfg.githubRepos },
       comment: (body) => store.comment(issue.id, body),
       requestApproval: (reason, call) =>
@@ -93,6 +123,17 @@ async function main() {
   console.log(`Keys read from: ${keyNames.join(", ") || "none of the alternates"}`);
   // Say why an app is refused (the reason names settings, never their values), so the owner can fix the right one.
   for (const [k, v] of Object.entries(cfg.githubApps)) if (v && "error" in v) console.log(`GitHub app ${k}: ${v.error}`);
+  // ARN-214: what each app's installation actually holds, so a grant beyond what the engine uses is visible.
+  for (const [k, v] of Object.entries(cfg.githubApps)) {
+    if (!v || "error" in v) continue;
+    const agent = k as keyof typeof cfg.githubApps;
+    try {
+      await tokens.tokenFor(agent);
+      console.log(tokens.permissionReport(agent) ?? `GitHub app ${k}: permissions not read`);
+    } catch (e) {
+      console.log(`GitHub app ${k}: permissions not read (${(e as Error).message})`);
+    }
+  }
 
   const once = async () => {
     const r = await tick(deps);
@@ -105,6 +146,13 @@ async function main() {
   if (cmd === "status" || cmd === "tick") {
     const r = await once();
     console.log(JSON.stringify(r, null, 2));
+    // Back-to-back runs (src/chain.ts): tell the workflow whether to start the next run now. Live runs only.
+    if (cmd === "tick" && process.env["GITHUB_OUTPUT"]) {
+      const chain = chainFrom(process.env["ACP_CHAIN"]);
+      const more = await shouldChain({ dryRun: cfg.dryRun, halt, report: r, chain });
+      appendFileSync(process.env["GITHUB_OUTPUT"], `more=${more}\nnext_chain=${chain + 1}\n`);
+      console.log(more ? `Work moved forward; starting run ${chain + 1} of a chain of at most 12 next.` : "No next run: nothing moved forward this run.");
+    }
     return;
   }
   if (cmd === "run") {

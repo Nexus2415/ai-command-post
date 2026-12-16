@@ -154,7 +154,7 @@ test("readActivity: claims, then rows, then claims again, by time, with GETs onl
   assert.ok(db.seen.every(s => s.startsWith("GET ")), "read-only");
   assert.equal(db.seen.length, 3);
   assert.match(db.seen[0]!, /acp_claims\?select=issue_id,executor,run_id,claimed_at&claimed_at=gte\.[^&]+&order=claimed_at\.desc&limit=1000$/);
-  assert.match(db.seen[1]!, /acp_activity\?select=run_id,issue_id,seq,identifier,executor,kind,step,at&at=gte\.[^&]+&order=at\.desc&limit=1000$/);
+  assert.match(db.seen[1]!, /acp_activity\?select=\*&at=gte\.[^&]+&order=at\.desc&limit=1000$/);
   assert.equal(db.seen[2], db.seen[0]);
 });
 
@@ -448,4 +448,175 @@ test("task rows: taskWorking is true only for a fresh working report naming that
   assert.equal(L.taskWorking({ ...rep, status: "unavailable" }, "ARN-12", NOW), false);
   assert.equal(L.taskWorking(rep, "ARN-12", NOW + HEARTBEAT_TTL_MS), false, "the report ages out");
   assert.equal(L.taskWorking(report({ claude: { state: "completed", issue: "ARN-12", at: iso(20_000) } }), "ARN-12", NOW), false);
+});
+
+// ---------- ARN-186: squadron agents and the chain of command ----------
+
+import { ROSTER } from "../src/roster.ts";
+
+test("squadron: the site's copy matches the engine roster exactly (names, sections, lead model)", () => {
+  assert.deepEqual(wa.SQUADRON.map((m: any) => ({ ...m })), ROSTER.map(a => ({ id: a.id, name: a.name, section: a.section, lead: a.runsOn })));
+  assert.equal((wa.memberFor as any)("[Inspector] Check PR #1")?.id, "inspector");
+  assert.equal((wa.memberFor as any)("  [writer] doc")?.id, "writer", "same rule as rosterAgentFor: exact name, any case");
+  assert.equal((wa.memberFor as any)("[Claude] code"), null);
+  assert.equal((wa.memberFor as any)(undefined), null);
+});
+
+const titles = new Map([["ARN-12", "[Inspector] Check the page"], ["ARN-13", "[Claude] Plain task"]]);
+const members = (rows: any[], claims: any[], ok = true) => projectActivity({ ok, rows, claims, titles, nowMs: NOW });
+
+test("squadron: work on an [Inspector] task lights up the Inspector under Claude, and nobody else", () => {
+  const p = members([row("started", 30_000), row("step", 10_000)], [claim("iss-1", "acp:claude", "run-a", 35_000)]);
+  assert.equal(p.agents.claude.state, "working");
+  assert.equal(p.members.inspector.state, "working");
+  assert.equal(p.members.inspector.issue, "ARN-12");
+  for (const id of ["commander", "engineer", "writer", "researcher", "quartermaster"]) assert.equal(p.members[id].state, "idle");
+});
+
+test("squadron: a plain [Claude] task keeps every agent idle; a result stays with the agent that did it", () => {
+  const plain = members([row("started", 30_000, { ident: "ARN-13" }), row("step", 10_000, { ident: "ARN-13" })], [claim("iss-1", "acp:claude", "run-a", 35_000)]);
+  assert.equal(plain.agents.claude.state, "working");
+  assert.ok(Object.values(plain.members).every((m: any) => m.state === "idle"));
+  const done = members([row("started", 50_000), row("step", 40_000), row("blocked", 30_000)], [claim("iss-1", "acp:claude", "run-a")]);
+  assert.equal(done.members.inspector.state, "blocked");
+  assert.equal(done.members.inspector.issue, "ARN-12");
+});
+
+test("squadron: no titles, an unreadable store or an unknown lead never shows an agent working or idle by guess", () => {
+  const noTitles = projectActivity({ ok: true, rows: [row("started", 30_000), row("step", 10_000)], claims: [claim("iss-1", "acp:claude", "run-a", 35_000)], nowMs: NOW });
+  assert.equal(noTitles.members.inspector.state, "idle", "the run is Claude's own until a title names an agent");
+  const down = members([], [], false);
+  assert.ok(Object.values(down.members).every((m: any) => m.state === "unknown"));
+  const quiet = members([row("started", 30_000)], [claim("iss-1", "acp:claude", "run-a", 35_000)]);
+  assert.equal(quiet.agents.claude.state, "unknown");
+  assert.equal(quiet.members.inspector.state, "unknown", "started but no admitted model call: unknown, not working");
+  const bad = members([], [{ issue_id: "iss-9", executor: "acp:claude", run_id: "r", claimed_at: "nonsense" }]);
+  assert.equal(bad.agents.claude.state, "unknown");
+  assert.equal(bad.members.engineer.state, "unknown", "while the lead can't be confirmed, its agents can't read idle");
+});
+
+test("squadron: /api/console passes task titles, and the report lists the squadron", async () => {
+  const r = wa.activityReport({ ok: true, configured: true, complete: true, rows: [row("started", 30_000), row("step", 10_000)], claims: [claim("iss-1", "acp:claude", "run-a", 35_000)] }, NOW, new Map(), titles);
+  assert.equal(r.members.inspector.state, "working");
+  assert.equal(r.squadron.length, 6);
+  assert.equal(wa.activityReport({ configured: false }, NOW).members.inspector.state, "unknown");
+  assert.match(readFileSync(new URL("../api/console.js", import.meta.url), "utf8"), /activityReport\(snapshot, now\(\)\.getTime\(\), linear, titles\)/);
+});
+
+const squadReport = (agents: object, mem: object, o: object = {}) => report(agents, { squadron: wa.SQUADRON, members: mem, ...o });
+
+test("chain of command: one look says who is working, through which squadron agent", () => {
+  const L = sandbox.ACPLive;
+  const rep = squadReport({ claude: { state: "working", issue: "ARN-12", step: 4, at: iso(3_000), issues: ["ARN-12"] }, chatgpt: { state: "idle" }, perplexity: { state: "idle" } },
+    { inspector: { state: "working", issue: "ARN-12", step: 4, at: iso(3_000) } });
+  const b = L.baseView(rep, NOW);
+  assert.equal(b.state, "working");
+  assert.equal(b.headline, "1 agent working now");
+  assert.equal(JSON.stringify(b.working.map((w: any) => [w.leadName, w.agent, w.issue])), JSON.stringify([["Claude", "Inspector", "ARN-12"]]));
+  assert.equal(L.memberView(rep, "inspector", NOW).state, "working");
+  assert.equal(L.memberView(rep, "writer", NOW).state, "unknown", "no entry for an agent: unknown, not idle");
+  assert.equal(L.squadron(rep).length, 6);
+  assert.equal(L.squadron({ squadron: [{ id: "x", name: "<b>", lead: "claude" }, { id: "ok-1", name: "Ok", lead: "gemini" }] }).length, 0, "malformed or suspended-lead entries are dropped");
+});
+
+test("chain of command: idle only when every lead is confirmed idle; otherwise unknown, never working", () => {
+  const L = sandbox.ACPLive;
+  const idle = L.baseView(squadReport({ claude: { state: "blocked", issue: "ARN-12", at: iso(60_000) }, chatgpt: { state: "idle" }, perplexity: { state: "idle" } },
+    { inspector: { state: "blocked", issue: "ARN-12", at: iso(60_000) } }), NOW);
+  assert.equal(idle.state, "idle");
+  assert.equal(idle.headline, "No agents working right now");
+  assert.match(idle.detail, /Claude › Inspector · blocked ARN-12/);
+  const unsure = L.baseView(squadReport({ claude: { state: "unknown", reason: "run went quiet" }, chatgpt: { state: "idle" }, perplexity: { state: "idle" } }, {}), NOW);
+  assert.equal(unsure.state, "unknown");
+  assert.equal(L.baseView({ status: "unavailable" }, NOW).state, "unknown");
+  assert.equal(L.baseView(null, NOW).state, "unknown");
+  const stale = squadReport({ claude: { state: "working", issue: "ARN-12", at: iso(HEARTBEAT_TTL_MS + 10_000), issues: ["ARN-12"] }, chatgpt: { state: "idle" }, perplexity: { state: "idle" } }, {});
+  assert.notEqual(L.baseView(stale, NOW).state, "working", "an aged heartbeat never reads as working");
+});
+
+test("refresh pace: every 10 seconds while a run may be live, otherwise every minute", () => {
+  assert.equal(core.refreshEvery({ agents: { claude: { state: "working" } } }), core.FAST_MS);
+  assert.equal(core.refreshEvery({ agents: { claude: { state: "unknown", reason: "run started; no model call admitted yet" } } }), core.FAST_MS);
+  assert.equal(core.refreshEvery({ agents: { claude: { state: "idle" }, chatgpt: { state: "completed" } } }), core.SLOW_MS);
+  assert.equal(core.refreshEvery(undefined), core.SLOW_MS);
+  assert.equal(core.FAST_MS, 10000);
+});
+
+test("squadron styles: only working moves, motion pauses when hidden and stops for reduced motion, chips are 44px", () => {
+  const css = readFileSync(new URL("../dashboard/squadron.css", import.meta.url), "utf8");
+  const animated = [...css.matchAll(/([^{}]+)\{[^}]*animation:live-/g)].map(m => m[1]!.trim());
+  assert.ok(animated.length > 0 && animated.every(sel => sel.includes("live-working")), animated.join(" | "));
+  assert.match(css, /prefers-reduced-motion:reduce\)\{[^}]*animation:none!important/);
+  assert.match(css, /html\[data-hidden\][^{]*\{animation-play-state:paused\}/);
+  assert.match(css, /\.sqc\{[^}]*min-height:44px/);
+  assert.match(css, /max-width:640px\)\{\s*\.chain\{grid-template-columns:minmax\(0,1fr\)/, "the chain stacks on phones");
+});
+
+// ---------- ARN-217: the engine records which squadron agent ran ----------
+
+test("ARN-217 engine: every row of a squadron run names the agent; a plain run names none", async () => {
+  const free = { budget: new Budget({ capUsd: 15, path: null, rates: { ...RATES, claude: { inputPerM: 0, outputPerM: 0, freeTier: true } } }) };
+  {
+    const store = new Store(); store.add({ title: "[Engineer] fix the page" });
+    const activity = memoryActivity("run-e");
+    await tick(deps(store, { claude: scripted([TOOL, DONE]) }, { activity, ...free }));
+    assert.equal(kinds(activity), "started,step,step,done");
+    assert.ok(activity.events.every(e => e.member === "engineer" && e.executor === "acp:claude"));
+  }
+  {
+    const store = new Store(); store.add({ title: "[Claude] plain task" });
+    const activity = memoryActivity("run-p");
+    await tick(deps(store, { claude: scripted([DONE]) }, { activity, ...free }));
+    assert.ok(activity.events.length > 0 && activity.events.every(e => e.member === null));
+  }
+});
+
+test("ARN-217 sink: writes the member column, and falls back without it (logged once) while the column is missing", async () => {
+  const bodies: any[] = [];
+  const logs: string[] = [];
+  let column = true;
+  const f = (async (_u: any, init: any) => {
+    const b = JSON.parse(init.body); bodies.push(b);
+    if ("member" in b && !column) return new Response(JSON.stringify({ code: "PGRST204", message: "Could not find the 'member' column of 'acp_activity' in the schema cache" }), { status: 400 });
+    return new Response(null, { status: 201 });
+  }) as typeof fetch;
+  const ok = supabaseActivity("https://x.supabase.co", "k", "run", f, () => NOW, l => logs.push(l));
+  await ok.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "started", undefined, "inspector");
+  assert.equal(bodies[0].member, "inspector");
+  await ok.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "step", 1);
+  assert.equal("member" in bodies[1], false, "a plain run sends no member field at all");
+  bodies.length = 0; column = false;
+  const old = supabaseActivity("https://x.supabase.co", "k", "run", f, () => NOW, l => logs.push(l));
+  await old.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "started", undefined, "inspector");
+  await old.record({ id: "i", identifier: "ARN-1" }, "acp:claude", "done", undefined, "inspector");
+  assert.deepEqual(bodies.map(b => "member" in b), [true, false, false], "one refused try, then rows without the column");
+  assert.deepEqual(bodies.map(b => b.seq), [1, 1, 2], "the fallback keeps the row's sequence number");
+  assert.equal(logs.filter(l => l.includes("member column is missing")).length, 1);
+  assert.equal(logs.filter(l => l.includes("not written")).length, 0, "rows still land: telemetry is not lost");
+});
+
+const withMember = (r: any, member: string | null) => ({ ...r, member });
+
+test("ARN-217 Team map: the recorded agent wins over the title, and the title is only the fallback for older rows", () => {
+  const c = [claim("iss-1", "acp:claude", "run-a", 35_000)];
+  // The title says Inspector but the engine recorded Engineer: the Engineer is shown working.
+  const rec = members([withMember(row("started", 30_000), "engineer"), withMember(row("step", 10_000), "engineer")], c);
+  assert.equal(rec.members.engineer.state, "working");
+  assert.equal(rec.members.engineer.issue, "ARN-12");
+  assert.equal(rec.members.inspector.state, "idle");
+  // A row from before the column existed (member null/absent) still uses the "[Inspector]" title.
+  const old = members([withMember(row("started", 30_000), null), row("step", 10_000)], c);
+  assert.equal(old.members.inspector.state, "working");
+  // An unknown id, or one the site can't place under this lead AI, is ignored rather than trusted.
+  assert.equal((wa.validEvent as any)(withMember(row("step", 1_000), "janitor")).member, null);
+  assert.equal((wa.validEvent as any)({ ...withMember(row("step", 1_000), "engineer"), executor: "acp:chatgpt" }).member, null);
+  // Rows of one run that disagree about the agent name nobody.
+  const split = members([withMember(row("started", 30_000), "engineer"), withMember(row("step", 10_000), "writer")], c);
+  assert.ok(Object.values(split.members).every((m: any) => m.state === "idle"));
+  assert.equal(split.agents.claude.state, "working", "the lead AI still shows its own live run");
+});
+
+test("ARN-217 schema: workspace.sql adds the nullable, checked member column", () => {
+  const sql = readFileSync(new URL("../db/workspace.sql", import.meta.url), "utf8");
+  assert.match(sql, /alter table acp_activity add column if not exists member text check \(member is null or member ~ '\^\[a-z\]\[a-z0-9-\]\{1,30\}\$'\);/);
 });

@@ -5,7 +5,7 @@
   // Where to go after signing in: only a page on this site (a path starting with one "/"), never another address.
   function safeNext(raw) {
     const s = String(raw || "");
-    return /^\/(?!\/)[A-Za-z0-9._~\-\/]*(\?[A-Za-z0-9._~\-=&%+]*)?$/.test(s) && !s.includes("\\") ? s : "/home.html";
+    return /^\/(?!\/)[A-Za-z0-9._~\-\/]*(\?[A-Za-z0-9._~\-=&%+]*)?$/.test(s) && !s.includes("\\") ? s : "/workspace.html";
   }
   async function call(action, args) {
     let r;

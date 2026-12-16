@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentFor, titleFor } from "../src/agents.ts";
-import { Budget, DEFAULT_RATES } from "../src/budget.ts";
+import { Budget, DEFAULT_RATES, LedgerCheckpoint, ledgerFromContent, type LedgerState } from "../src/budget.ts";
 import { loadConfig, type AgentKey } from "../src/config.ts";
 import { extractJson } from "../src/json.ts";
 import type { Issue, StateType, TaskStore } from "../src/linear.ts";
@@ -869,4 +869,179 @@ test("ARN-45: only a real summary header stops reconciliation, and a posted summ
   const moved = setup([{ body: other.receipt.body, createdAt: "2026-11-02T10:00:00.000Z" }]);
   await tick(moved.d);
   assert.equal(moved.seen.length, 1, "a receipt from different evidence doesn't close the command");
+});
+
+test("invokeCall reads a tool call the model wrote as XML, with one input or one parameter per field (ARN-226)", async () => {
+  const { invokeCall } = await import("../src/json.ts");
+  assert.deepEqual(invokeCall('<invoke name="firecrawl.search"> <parameter name="input">{"query":"ko-fi fees"}</parameter> </invoke>'), { tool: "firecrawl.search", input: { query: "ko-fi fees" } });
+  assert.deepEqual(invokeCall('ok\n<invoke name="firecrawl.search">\n<parameter name="query">ko-fi fees</parameter>\n<parameter name="limit">3</parameter>\n</invoke>'), { tool: "firecrawl.search", input: { query: "ko-fi fees", limit: 3 } });
+  assert.equal(invokeCall('{"tool":"x","input":{}}'), null, "plain JSON is left to extractJson");
+  assert.equal(invokeCall('<invoke name="x"> never closed'), null);
+});
+
+test("paid execution confirms reservation before provider, persists actual settlement, survives lost runner cache", async () => {
+  const store = new MemoryStore();
+  store.add({title:"[Claude] synthetic report"});
+  let remote: unknown = null;
+  let writes = 0, calls = 0;
+  const checkpoint = new LedgerCheckpoint({read: async()=>structuredClone(remote),
+    write: async content=>{writes++;remote=ledgerFromContent(content);}},remote);
+  const d=deps(store,{claude:{async chat(){
+    calls++;
+    const ledger=remote as LedgerState;
+    assert.equal(ledger.entries.length,1);
+    assert.ok(ledger.entries[0]!.id && ledger.entries[0]!.usd>0);
+    assert.equal(ledger.entries[0]!.reportedUsd,undefined);
+    // Recreate the budget with no local cache before the response arrives.
+    const fresh=new Budget({capUsd:1,path:null,remote:structuredClone(remote)});
+    assert.equal(fresh.spentUsd(),ledger.entries[0]!.usd);
+    return {text:JSON.stringify({status:"done",final:"Synthetic evidence."}),inputTokens:100,outputTokens:50,
+      reportedUsage:{provider:"anthropic",responseId:"synthetic-1",reasoningTokens:null,requestedModel:"claude-sonnet-5-5",reportedModel:"claude-sonnet-5-5",totalInputTokens:100,outputTokens:50,cacheReadTokens:0,cacheWriteTokens:0}};
+  }}},{ACP_MONTHLY_BUDGET_USD:"1"});
+  d.ledgerCheckpoint=checkpoint;
+  await tick(d);
+  assert.equal(calls,1);
+  assert.equal(writes,2);
+  assert.equal(checkpoint.failure,null);
+  assert.equal((remote as unknown as LedgerState).entries.length,1);
+  assert.equal((remote as unknown as LedgerState).entries[0]!.reportedUsd,0.0007);
+  assert.equal(store.issues[0]!.stateType,"completed");
+});
+
+test("paid execution holds on read, write, divergence or unconfirmed reservation; no provider call",async()=>{
+  for(const failure of ["read","write","divergence","stale-readback"]){
+    const store=new MemoryStore();store.add({title:"[Claude] synthetic"});
+    let remote:unknown=null, reads=0,calls=0,writes=0;
+    const checkpoint=new LedgerCheckpoint({read:async()=>{
+      reads++;
+      if(failure==="read")throw Error("read failed");
+      if(failure==="divergence")return {month:"2099-01",entries:[]};
+      return structuredClone(remote);
+    },write:async c=>{
+      writes++;
+      if(failure==="write")throw Error("write failed");
+      if(failure!=="stale-readback")remote=ledgerFromContent(c);
+    }},null);
+    const d=deps(store,{claude:{async chat(){calls++;throw Error("must not dispatch");}}},{ACP_MONTHLY_BUDGET_USD:"1"});
+    d.ledgerCheckpoint=checkpoint;
+    await tick(d);
+    assert.equal(calls,0,failure);
+    assert.ok(checkpoint.failure,failure);
+    const before=writes;
+    await assert.rejects(checkpoint.save(d.budget.snapshot()));
+    assert.equal(writes,before,"failure is latched: "+failure);
+    assert.ok(reads>0);
+  }
+});
+
+test("a lost paid response leaves the full durable reservation",async()=>{
+  const store=new MemoryStore();store.add({title:"[Claude] synthetic"});
+  let remote:unknown=null,calls=0;
+  const checkpoint=new LedgerCheckpoint({read:async()=>structuredClone(remote),write:async c=>{remote=ledgerFromContent(c);}},null);
+  const d=deps(store,{claude:{async chat(){calls++;throw new ProviderError("claude",401,"synthetic lost response");}}},{ACP_MONTHLY_BUDGET_USD:"1"});
+  d.ledgerCheckpoint=checkpoint;
+  await tick(d);
+  assert.equal(calls,1);
+  const fresh=new Budget({capUsd:1,path:null,remote:structuredClone(remote)});
+  assert.ok(fresh.spentUsd()>0);
+  assert.equal(fresh.summary().unreportedCalls,1);
+});
+
+test("stop after durable reservation but before provider dispatch preserves the hold",async()=>{
+  const {STOPPED}=await import("../src/stop-switch.ts");
+  const store=new MemoryStore();store.add({title:"[Claude] synthetic"});
+  let remote:unknown=null,calls=0;
+  const checkpoint=new LedgerCheckpoint({read:async()=>structuredClone(remote),write:async c=>{remote=ledgerFromContent(c);}},null);
+  const d=deps(store,{claude:{async chat(){calls++;throw Error("must not dispatch");}}},{ACP_MONTHLY_BUDGET_USD:"1"});
+  d.ledgerCheckpoint=checkpoint;d.halt=async()=>remote?STOPPED:null;
+  await tick(d);
+  assert.equal(calls,0);
+  assert.equal((remote as unknown as LedgerState).entries.length,1);
+  assert.equal((remote as unknown as LedgerState).entries[0]!.reportedUsd,undefined);
+});
+
+
+test("ARN-274: a fresh objective tick cannot spend an unresolved prior reservation again",async(t)=>{
+  const {memoryClaims}=await import("../src/claims.ts");
+  const store=new MemoryStore();
+  const obj=store.add({title:"[Objective] Build a synthetic milestone",description:"Fictional acceptance criteria."});
+  const rows=new Map<string,{executor:string;run:string;at:number}>();
+  // Synthetic fixed output rate: the cap allows a single 8k planning reservation, not two.
+  // No real provider or actual bill; input cost is zero to isolate reservation admission.
+  const rates={...TEST_RATES,claude:{inputPerM:0,outputPerM:10,freeTier:false}};
+  const cap="0.12";
+  let remote:unknown=null,dispatches=0;
+  const fresh=()=>{
+    const d=deps(store,{claude:{async chat(){
+      dispatches++;
+      const ledger=remote as LedgerState;
+      assert.equal(ledger.entries.length,1,"reservation exists before dispatch");
+      assert.equal(ledger.entries[0]!.issue,obj.identifier);
+      assert.equal(ledger.entries[0]!.reportedUsd,undefined);
+      throw new ProviderError("claude",401,"synthetic lost response");
+    }}},{ACP_MONTHLY_BUDGET_USD:cap,ACP_DEFAULT_LEAD:"claude",ACP_PROVENANCE_SECRET:"test-only-provenance-secret-arn274"});
+    d.budget=new Budget({capUsd:d.cfg.monthlyBudgetUsd,path:null,rates,remote:structuredClone(remote)});
+    d.claims=memoryClaims(rows);
+    d.ledgerCheckpoint=new LedgerCheckpoint({read:async()=>structuredClone(remote),write:async c=>{remote=ledgerFromContent(c);}},structuredClone(remote));
+    return d;
+  };
+  const first=fresh();
+  await tick(first);
+  assert.equal(dispatches,1);
+  assert.equal(store.issues.length,1,"no goal created from a lost response");
+  const saved=structuredClone(remote) as LedgerState;
+  assert.equal(saved.entries.length,1);
+  assert.equal(saved.entries[0]!.reportedUsd,undefined);
+  assert.ok(saved.entries[0]!.usd>0);
+  const expected=first.budget.spentUsd();
+  assert.ok(expected<Number(cap)&&expected*2>Number(cap));
+  for(let i=0;i<2;i++){
+    const next=fresh();
+    assert.equal(next.budget.spentUsd(),expected,"fresh engine retained the reservation");
+    assert.equal(next.budget.summary().unreportedCalls,1);
+    const report=await tick(next);
+    assert.equal(dispatches,1,"duplicate wake cannot dispatch another unaffordable call");
+    assert.equal(store.issues.length,1,"no fabricated goal");
+    assert.notEqual(obj.stateType,"completed","no fabricated completion");
+    assert.ok(report.waiting.some(s=>s.includes(obj.identifier)&&s.includes("left of")),"budget hold is visible");
+    assert.deepEqual(remote,saved,"no duplicate or erased durable reservation");
+  }
+  t.diagnostic(`observed provider dispatches=${dispatches}, durable reservations=${(remote as LedgerState).entries.length}, unreported=${fresh().budget.summary().unreportedCalls}`);
+});
+
+test("ARN-279: command reconciliation holds outcome writes when Stop changes during the model call", async () => {
+  const { STOPPED, UNREADABLE } = await import("../src/stop-switch.ts");
+  for (const failure of ["stopped", "unreadable"] as const) {
+    for (const anyDone of [true, false]) {
+      const store = new MemoryStore();
+      const cmd = store.add({ title: "[ChatGPT] Synthetic command", description: `**${COMMAND_MARKER}**`, stateType: "started" });
+      if (anyDone) addDone(store, { title: "[ChatGPT] Synthetic step", parentId: cmd.id });
+      else store.add({ title: "[ChatGPT] Blocked synthetic step", parentId: cmd.id, stateType: "canceled" });
+      let interrupted = false;
+      let calls = 0;
+      const d = deps(store, { chatgpt: { async chat() {
+        calls++;
+        interrupted = true;
+        return { text: "Synthetic summary.", inputTokens: 100, outputTokens: 50 };
+      } } });
+      d.halt = async () => {
+        if (!interrupted) return null;
+        if (failure === "unreadable") throw new Error("synthetic stop read failure");
+        return STOPPED;
+      };
+      const held = await tick(d);
+      const summaries = () => (store.comments.get(cmd.id) ?? []).filter(c => isSummary(c.body));
+      assert.equal(calls, 1);
+      assert.equal(cmd.stateType, "started");
+      assert.equal(summaries().length, 0);
+      assert.ok(held.waiting.includes(`${cmd.identifier}: ${failure === "stopped" ? STOPPED : UNREADABLE}`));
+      assert.ok(!held.reconciled.includes(cmd.identifier));
+      const seen: ChatMessage[][] = [];
+      const fresh = await tick(deps(store, { chatgpt: scripted(["Synthetic summary."], seen) }));
+      assert.equal(seen.length, 1);
+      assert.equal(cmd.stateType, anyDone ? "completed" : "canceled");
+      assert.equal(summaries().length, 1);
+      assert.ok(fresh.reconciled.includes(cmd.identifier));
+    }
+  }
 });

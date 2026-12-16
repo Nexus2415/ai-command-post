@@ -21,7 +21,8 @@ test("ARN-159 animation is request-bound, not an inferred live worker", () => {
   const js = read("command.js"), html = read("command.html"), css = read("nexia.css");
   assert.match(js, /dataset.reading = "true"/);
   assert.match(js, /delete \$\("orb"\).dataset.reading/);
-  assert.match(js, /Execution activity unverified/);
+  // ARN-186: the orb now carries the evidence-backed base answer (live-activity.js baseView), never a lane guess.
+  assert.match(js, /\$\("orbActivity"\)\.textContent = b \? b\.headline : "Agent activity unconfirmed"/);
   assert.match(html, /\.orb\[data-reading="true"\]::before/);
   assert.match(css, /prefers-reduced-motion:reduce/);
   assert.match(css, /\.ax-task-detail\[hidden\]/);

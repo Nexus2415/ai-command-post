@@ -32,7 +32,7 @@ class FakeEl {
 }
 
 let doc: any;
-function setup(responses: (path: string, init: any) => any) {
+function setup(responses: (path: string, init: any) => any, search = "") {
   const byId: Record<string, FakeEl> = {};
   const intentBtns = ["command", "question"].map(k => { const b = new FakeEl("button"); b.dataset["intent"] = k; return b; });
   const legacy = [new FakeEl("span"), new FakeEl("section")];
@@ -72,6 +72,7 @@ function setup(responses: (path: string, init: any) => any) {
     },
   };
   ctx.window = ctx;
+  if (search) { ctx.location = { search }; ctx.URLSearchParams = URLSearchParams; }
   vm.runInNewContext(src, ctx);
   ctx.ACPConsole.start();
   return { ctx, $: doc.getElementById, store, writes, sessionWrites, calls, prompts, expired, intentBtns, legacy };
@@ -484,4 +485,21 @@ test("closing a thread after its opener was redrawn away focuses the task list, 
   t.$("cRefresh").disabled = true; // a reload is in flight
   t.$("cDetailClose").onclick({});
   assert.equal(doc.activeElement, t.$("cList"));
+});
+
+test("Home's Objective/Goal shortcuts pick that button and fill the box, but send nothing", async () => {
+  const t = setup(() => ok(overviewJson), "?intent=objective&text=" + encodeURIComponent("Build the City office"));
+  await flush();
+  assert.equal(t.$("cSend").textContent, "Start objective");
+  assert.equal(t.$("cText").value, "Build the City office");
+  assert.equal(t.calls.filter(c => c.path === "/api/intake").length, 0, "nothing filed until Send");
+  const g = setup(() => ok(overviewJson), "?intent=goal");
+  await flush();
+  assert.equal(g.$("cSend").textContent, "Start goal");
+  assert.equal(g.$("cText").value, "");
+  for (const bad of ["?intent=merge", "?intent=", "?text=x&intent=__proto__"]) {
+    const b = setup(() => ok(overviewJson), bad);
+    await flush();
+    assert.equal(b.$("cSend").textContent, "Send command", bad);
+  }
 });

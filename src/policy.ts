@@ -12,6 +12,7 @@ export const TOOL_TIERS: Record<string, Tier> = {
   "github.read_file": "green",
   "github.list_tree": "green",
   "github.read_files": "green",
+  "github.pr_diff": "green",
   "github.search_issues": "green",
   "firecrawl.search": "green",
   "firecrawl.scrape": "green",

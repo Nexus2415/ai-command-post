@@ -5,9 +5,21 @@ on:
   schedule:
     # Off-peak minutes: GitHub often delays or drops schedules on the busy :00/:15/:30/:45 marks.
     - cron: "7,22,37,52 * * * *"
+  # GitHub fires the schedule only every few hours in practice (run history 2026-11-26..12-01), so a merge used to sit
+  # until someone pressed Run. A merge to main wakes the engine at once: a goal step waiting for that merge moves on.
+  # It is an ordinary run: ACP_ACTIVE, the budget, the caps and Stop everything bound it, and an idle run calls no model.
+  push:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      chain:
+        description: "Back-to-back run number (set by the engine itself; leave empty)"
+        required: false
+        default: ""
 permissions:
   contents: read
+  # Only so a run that moved work forward can start the next run (src/chain.ts). It can't change code or settings.
+  actions: write
 concurrency:
   group: acp-engine
   cancel-in-progress: false
@@ -29,17 +41,26 @@ jobs:
           key: acp-ledger-${{ github.run_id }}
           restore-keys: acp-ledger-
       - name: Run one cycle
+        id: tick
         run: node src/cli.ts tick
         env:
+          ACP_CHAIN: ${{ inputs.chain }}
           ACP_ACTIVE: ${{ vars.ACP_ACTIVE }}
           ACP_DRY_RUN: ${{ vars.ACP_DRY_RUN || 'true' }}
           ACP_MONTHLY_BUDGET_USD: ${{ vars.ACP_MONTHLY_BUDGET_USD || '0' }}
           ACP_LEDGER_RESET: ${{ vars.ACP_LEDGER_RESET }}
+          # The owner's choice to count real cost instead of the estimate (ARN-172/ARN-206). Off unless set to true.
+          ACP_SETTLE_ACTUAL_USAGE: ${{ vars.ACP_SETTLE_ACTUAL_USAGE || 'false' }}
           ACP_ALLOW_PULL_REQUESTS: ${{ vars.ACP_ALLOW_PULL_REQUESTS || 'false' }}
+          # ARN-232: the engine merges Nexus2415/arnexyia-city pull requests (only that repo, fixed in src/self-merge.ts)
+          # after checks pass and the Inspector says PASS. Set the variable to false to switch it off; it can't widen it.
+          ACP_CITY_SELF_MERGE: ${{ vars.ACP_CITY_SELF_MERGE || 'true' }}
           ACP_MAX_STEPS: ${{ vars.ACP_MAX_STEPS || '6' }}
           # Goal caps (src/goals.ts): most steps and most engine runs one [Goal] issue may use. Code caps them at 25 and 50.
           ACP_GOAL_MAX_TASKS: ${{ vars.ACP_GOAL_MAX_TASKS || '6' }}
           ACP_GOAL_MAX_RUNS: ${{ vars.ACP_GOAL_MAX_RUNS || '10' }}
+          # Objective cap (src/objectives.ts): most goals one [Objective] issue may start. Code caps it at 20.
+          ACP_OBJECTIVE_MAX_GOALS: ${{ vars.ACP_OBJECTIVE_MAX_GOALS || '3' }}
           ACP_LINEAR_TEAM_KEY: ${{ vars.ACP_LINEAR_TEAM_KEY || 'ARN' }}
           ACP_DEFAULT_LEAD: ${{ vars.ACP_DEFAULT_LEAD || 'claude' }}
           ACP_GITHUB_REPOS: ${{ vars.ACP_GITHUB_REPOS }}
@@ -79,3 +100,10 @@ jobs:
         with:
           path: .acp
           key: acp-ledger-${{ github.run_id }}
+      # GitHub's schedule fires only every few hours in practice, so a run that moved work forward starts the next one.
+      # It queues behind this run (concurrency group above) and stops by itself when a run moves nothing (src/chain.ts).
+      - name: Start the next run
+        if: steps.tick.outputs.more == 'true'
+        run: gh workflow run engine.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain="${{ steps.tick.outputs.next_chain }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
