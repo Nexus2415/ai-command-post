@@ -8,7 +8,7 @@ import { isGoal, RUN_MARKER, PAUSED_MARKER, runsUsed } from "../src/goals.ts";
 import type { Issue, StateType, TaskStore } from "../src/linear.ts";
 import { RECONCILED_MARKER, RESULT_MARKER, tick, type Deps } from "../src/orchestrator.ts";
 import type { ChatMessage, ModelClient } from "../src/providers.ts";
-import { STOPPED } from "../src/stop-switch.ts";
+import { STOPPED, UNREADABLE } from "../src/stop-switch.ts";
 
 class MemoryStore implements TaskStore {
   issues: Issue[] = [];
@@ -457,4 +457,48 @@ test("ARN-256: a goal closed early by a merged PR, with steps still open, is reo
   await store.comment(done.id, `${RECONCILED_MARKER} (Claude)\n\nGoal met.`);
   await tick(deps(store, {}));
   assert.equal(store.state(done.id), "completed", "a goal with the lead's closing report is never reopened");
+});
+
+test("ARN-278: goal review cannot apply any outcome after Stop changes during the model call", async () => {
+  const outcomes = [
+    JSON.stringify({ status: "done", summary: "Synthetic report complete." }),
+    JSON.stringify({ status: "continue", summary: "One more step.", tasks: [{ agent: "chatgpt", title: "Verify report", description: "Verify synthetic report." }] }),
+    "not usable JSON",
+  ];
+  for (const failure of ["stopped", "unreadable"] as const) {
+    for (const outcome of outcomes) {
+      const store = new MemoryStore();
+      const goal = store.add({ title: "[Goal] Write synthetic report", stateType: "started" });
+      const child = store.add({ title: "[ChatGPT] Write report", parentId: goal.id, stateType: "completed" });
+      await store.comment(child.id, "## Result (ChatGPT, done)\n\nSynthetic report.");
+      let interrupted = false;
+      let calls = 0;
+      const d = deps(store, { claude: { async chat() {
+        calls++;
+        interrupted = true;
+        return { text: outcome, inputTokens: 100, outputTokens: 50 };
+      } } });
+      d.halt = async () => {
+        if (!interrupted) return null;
+        if (failure === "unreadable") throw new Error("synthetic stop read failure");
+        return STOPPED;
+      };
+      const held = await tick(d);
+      assert.equal(calls, 1);
+      assert.equal(store.state(goal.id), "started");
+      assert.equal(store.kids(goal.id).length, 1);
+      assert.ok(!store.bodies(goal.id).some(b => b.startsWith(RECONCILED_MARKER) || b.startsWith(PAUSED_MARKER) || b.includes("Next steps from")));
+      assert.equal(runsUsed(await store.getComments(goal.id)), 1);
+      assert.ok(held.waiting.includes(`${goal.identifier}: ${failure === "stopped" ? STOPPED : UNREADABLE}`));
+      assert.ok(!held.reconciled.includes(goal.identifier));
+      const resumed: ChatMessage[][] = [];
+      const fresh = await tick(deps(store, { claude: scripted([JSON.stringify({ status: "done", summary: "Synthetic report complete." })], resumed) }));
+      assert.equal(resumed.length, 1);
+      assert.equal(store.state(goal.id), "completed");
+      assert.equal(store.kids(goal.id).length, 1);
+      assert.equal(store.bodies(goal.id).filter(b => b.startsWith(RECONCILED_MARKER)).length, 1);
+      assert.equal(runsUsed(await store.getComments(goal.id)), 2);
+      assert.ok(fresh.reconciled.includes(goal.identifier));
+    }
+  }
 });
