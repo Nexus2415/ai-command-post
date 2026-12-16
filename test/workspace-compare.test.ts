@@ -27,7 +27,8 @@ function harness(env: Record<string, string> = base, respond?: (url: string) => 
     const u = String(url);
     if (respond) return respond(u);
     if (u.includes("anthropic")) return json({ content: [{ type: "text", text: "Claude says" }], usage: { input_tokens: 1000, output_tokens: 500 } });
-    return json({ choices: [{ message: { content: u.includes("openai") ? "ChatGPT says" : "Perplexity says" } }], usage: { prompt_tokens: 100, completion_tokens: 50 } });
+    if (u.includes("perplexity")) return json({ object: "response", status: "completed", model: "perplexity/sonar", output: [{ type: "message", content: [{ type: "output_text", text: "Perplexity says" }] }], usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 } });
+    return json({ choices: [{ message: { content: "ChatGPT says" } }], usage: { prompt_tokens: 100, completion_tokens: 50 } });
   }) as typeof fetch;
   const call = (action: string, args: object = {}) =>
     handle({ method: "POST", headers, body: { action, args } }, env, () => store, { fetch: fakeFetch, now });
@@ -51,7 +52,7 @@ test("one message goes to several AIs and each answer is saved with its AI and c
   assert.equal(calls.length, 3);
   // Only the read-only web tools are offered in a discussion: no connectors, no Linear/GitHub, no proposals.
   for (const c of calls) {
-    const names = (c.body.tools ?? []).map((t: any) => t.name ?? t.function?.name).sort();
+    const names = (c.body.tools ?? []).map((t: any) => t.name ?? t.function?.name ?? t.type).sort(); // Perplexity: its own web_search tool
     assert.ok(names.every((n: string) => n === "web_read_page" || n === "web_search"), `only web tools: ${names}`);
   }
   assert.equal(calls.filter((c) => c.url.includes("firecrawl")).length, 0, "no web call unless an AI asks for one");

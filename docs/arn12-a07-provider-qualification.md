@@ -1,5 +1,7 @@
 # ARN-12 A07: provider adapter qualification (fake responses only)
 
+Follows ARN-174 (`docs/arn174-provider-qualification.md`), which tightened usage checks and flagged that Perplexity needed an Agent API adapter.
+
 Checked 2026-12-16 against each provider's official documentation. No API key was used and no live call was made.
 
 ## Sources read
@@ -22,6 +24,8 @@ Checked 2026-12-16 against each provider's official documentation. No API key wa
 | Perplexity endpoint | `POST https://api.perplexity.ai/chat/completions`, whose support Perplexity ended on 2026-09-27 | `POST https://api.perplexity.ai/v1/agent` with `model` (`sonar` is sent as `perplexity/sonar`), `input`, `instructions`, `max_output_tokens`, `tools: [web_search]`, `store: false`, `max_steps: 3` |
 | Perplexity response | `choices`, `citations` | `status` must be `completed` (`incomplete` = cut off), `error` must be null, text from `output_text` parts, sources from `search_results` items (http/https only, deduplicated, at most 10), usage `input_tokens` / `output_tokens` / `total_tokens` with the same bounds and consistency checks as the others, optional `cost.total_cost` kept as `reportedCostUsd` |
 
+The workspace chat (`api/_lib/workspace-models.js`) makes the same move to `POST /v1/agent` for Perplexity. It keeps Perplexity away from the workspace's own tools and attached files, and a reply costs the higher of Perplexity's reported USD total (which includes its searches) and the workspace rates, as OpenRouter replies already do.
+
 Unchanged on purpose: `redirect: "error"`, the 120-second timeout, no hidden retry for metered providers, and the existing usage bounds.
 
 ## Not verified, and decisions for the owner
@@ -29,5 +33,4 @@ Unchanged on purpose: `redirect: "error"`, the 120-second timeout, no hidden ret
 1. **Perplexity rates in `src/budget.ts` are out of date.** The docs list `perplexity/sonar` at $0.25 input and $2.50 output per million tokens, with search calls billed as tool calls (the sample shows $0.0025 for one search). The ledger still prices $1 / $1 per million plus $0.012 per request, which under-reserves output. Changing rates touches the spend path, so it is left for an owner-approved tariff update (B01). `reportedCostUsd` is recorded but not yet used by settlement.
 2. **Agent API details the docs leave open:** whether `input_tokens` already includes cache reads, whether a string `content` is accepted on input messages, and the reason behind `status: "incomplete"`. These are read as the OpenAI Responses shape does. They need one live call once a key and spend are approved.
 3. **OpenAI comparator model.** The engine default is still `gpt-5-mini`. Perplexity's model list shows `openai/gpt-5.6-sol`; the direct OpenAI id and tariff for "Sol" need confirming before B04.
-4. **Workspace chat (`api/_lib/workspace-models.js`) still calls Perplexity's old chat completions path.** It is a separate surface from the engine and is left for its own change.
-5. Perplexity's separate Search API (`POST /search`) is not used by the engine; research goes through Firecrawl.
+4. Perplexity's separate Search API (`POST /search`) is not used by the engine; research goes through Firecrawl.

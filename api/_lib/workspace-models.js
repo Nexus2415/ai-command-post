@@ -244,12 +244,11 @@ async function step(env, model, convo, tools, allowCalls, f, system, tier = "ful
       input: j.usage?.input_tokens, output: j.usage?.output_tokens,
     };
   }
-  if (model === "chatgpt" || model === "perplexity") {
-    const url = model === "chatgpt" ? "https://api.openai.com/v1/chat/completions" : "https://api.perplexity.ai/chat/completions";
-    const limit = model === "chatgpt" ? { max_completion_tokens: MAX_OUTPUT_TOKENS } : { max_tokens: MAX_OUTPUT_TOKENS };
-    // Perplexity searches the web itself and takes no tools.
-    return chatCompletions(f, url, key, {}, { model: status.id, ...limit }, model === "chatgpt", convo, tools, allowCalls, system);
+  if (model === "chatgpt") {
+    return chatCompletions(f, "https://api.openai.com/v1/chat/completions", key, {}, { model: status.id, max_completion_tokens: MAX_OUTPUT_TOKENS }, true, convo, tools, allowCalls, system);
   }
+  // Perplexity searches the web itself and takes none of the workspace's tools.
+  if (model === "perplexity") return perplexityAgent(f, key, status.id, convo, system);
   // Gemini: no tools here; it stays suspended in any case.
   const j = await postJson(f,
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(status.id)}:generateContent`,
@@ -265,7 +264,38 @@ async function step(env, model, convo, tools, allowCalls, f, system, tier = "ful
   };
 }
 
-// OpenAI-style chat completions, used by ChatGPT, Perplexity and OpenRouter.
+/**
+ * Perplexity's Agent API (ARN-12 A07). Perplexity ended support for Sonar Chat Completions on 2026-09-27
+ * (docs.perplexity.ai, "Migrate from Sonar"); the engine's adapter moved in src/providers.ts and this is the same
+ * request: provider/model id, message items, instructions, max_output_tokens, its own web_search tool, store false and
+ * a small max_steps bound. Perplexity never gets attached files, so every message is plain text.
+ */
+export const PERPLEXITY_AGENT_URL = "https://api.perplexity.ai/v1/agent";
+async function perplexityAgent(f, key, id, convo, system) {
+  const j = await postJson(f, PERPLEXITY_AGENT_URL, { authorization: `Bearer ${key}` }, {
+    model: id.includes("/") ? id : `perplexity/${id}`,
+    input: convo.map((m) => ({ type: "message", role: m.role, content: String(m.content ?? "") })),
+    instructions: system, max_output_tokens: MAX_OUTPUT_TOKENS, max_steps: 3, tools: [{ type: "web_search" }], store: false,
+  });
+  // Anything but a finished (or cut-off) answer is a failed call, never an empty reply.
+  if (j.error != null || (j.status !== "completed" && j.status !== "incomplete") || !Array.isArray(j.output)) {
+    throw new ModelError("The AI provider sent an invalid response.");
+  }
+  let text = j.output.filter((o) => o?.type === "message").flatMap((o) => (Array.isArray(o.content) ? o.content : []))
+    .filter((p) => p?.type === "output_text" && typeof p.text === "string").map((p) => p.text).join("");
+  const cites = j.output.filter((o) => o?.type === "search_results").flatMap((o) => (Array.isArray(o.results) ? o.results : []))
+    .map((r) => r?.url).filter((c) => typeof c === "string" && /^https?:\/\//.test(c));
+  if (cites.length) text += `\n\nSources:\n${[...new Set(cites)].slice(0, 10).map((c) => `- ${c}`).join("\n")}`;
+  const total = j.usage?.cost?.total_cost;
+  return {
+    text, calls: [],
+    input: j.usage?.input_tokens, output: j.usage?.output_tokens,
+    // Perplexity's own USD total includes its search calls; the caller counts the higher of it and our rates.
+    reportedUsd: j.usage?.cost?.currency === "USD" && Number.isFinite(total) && total >= 0 ? total : 0,
+  };
+}
+
+// OpenAI-style chat completions, used by ChatGPT and OpenRouter.
 async function chatCompletions(f, url, key, headers, params, toolsAllowed, convo, tools, allowCalls, system) {
   const useTools = toolsAllowed && tools.length;
   const j = await postJson(f, url, { authorization: `Bearer ${key}`, ...headers }, {
@@ -337,8 +367,8 @@ export async function runChat(env, model, history, { f = fetch, tools = [], runT
     }
     const i = tokens(r.input), o = tokens(r.output);
     inputTokens += i; outputTokens += o;
-    // Through OpenRouter, the higher of its reported cost and our own rates, plus the credit fee.
-    cost += status.via === "openrouter" ? Math.max(r.reportedUsd ?? 0, costUsd(model, i, o, tier)) * fee : costUsd(model, i, o, tier);
+    // The higher of a provider-reported cost (OpenRouter, Perplexity) and our own rates; OpenRouter adds its credit fee.
+    cost += Math.max(r.reportedUsd ?? 0, costUsd(model, i, o, tier)) * fee;
     text = r.text;
     if (!r.calls.length || !allowCalls || !tools.length) break;
     if (now() - started > DEADLINE_MS) { note = "Stopped early to stay inside the time limit."; break; }

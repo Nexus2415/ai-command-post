@@ -143,23 +143,33 @@ test("a provider failure keeps the user's message, hides the provider's text, an
   assert.equal((await call("chat", { threadId: t.id })).status, 400, "no second reply without a new message");
 });
 
-test("ChatGPT and Perplexity use chat completions; Perplexity's search fee and sources are kept", async () => {
+test("ChatGPT uses chat completions; Perplexity uses its Agent API, keeping its search fee and sources", async () => {
+  let reported = 0;
   const reply = () => new Response(JSON.stringify({
-    choices: [{ message: { content: "Answer" } }], usage: { prompt_tokens: 100, completion_tokens: 50 },
-    citations: ["https://example.com/a"],
+    object: "response", status: "completed", model: "perplexity/sonar",
+    output: [{ type: "search_results", results: [{ url: "https://example.com/a" }] }, { type: "message", content: [{ type: "output_text", text: "Answer" }] }],
+    usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150, ...(reported ? { cost: { currency: "USD", total_cost: reported } } : {}) },
+    choices: [{ message: { content: "Answer" } }],
   }));
   const { call, calls } = setup(base, reply);
   const p = await thread(call, "perplexity");
   const out = (await call("chat", { threadId: p.id, content: "Q" })).body as any;
-  assert.equal(calls[0]!.url, "https://api.perplexity.ai/chat/completions");
-  assert.equal(calls[0]!.body.max_tokens, 2048);
-  assert.match(out.message.content, /Sources:\n- https:\/\/example\.com\/a/);
+  assert.equal(calls[0]!.url, "https://api.perplexity.ai/v1/agent");
+  assert.equal(calls[0]!.body.model, "perplexity/sonar");
+  assert.equal(calls[0]!.body.max_output_tokens, 2048);
+  assert.equal(calls[0]!.body.store, false);
+  assert.deepEqual(calls[0]!.body.input.at(-1), { type: "message", role: "user", content: "Q" });
+  assert.match(out.message.content, /^Answer\n\nSources:\n- https:\/\/example\.com\/a/);
   assert.equal(out.message.cost_usd, Math.round(((100 + 50) / 1e6 + 0.012) * 1e6) / 1e6);
+  // Perplexity's own total, when higher than our rates (its search calls), is what the reply costs.
+  reported = 0.05;
+  const higher = (await call("chat", { threadId: p.id, content: "Q2" })).body as any;
+  assert.equal(higher.message.cost_usd, 0.05);
   const c = await thread(call, "chatgpt");
   await call("chat", { threadId: c.id, content: "Q" });
-  assert.equal(calls[1]!.url, "https://api.openai.com/v1/chat/completions");
-  assert.equal(calls[1]!.body.max_completion_tokens, 2048);
-  assert.equal(calls[1]!.headers.authorization, "Bearer synthetic-openai");
+  assert.equal(calls[2]!.url, "https://api.openai.com/v1/chat/completions");
+  assert.equal(calls[2]!.body.max_completion_tokens, 2048);
+  assert.equal(calls[2]!.headers.authorization, "Bearer synthetic-openai");
 });
 
 test("history is trimmed to the newest messages and starts with the user", () => {
