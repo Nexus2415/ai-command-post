@@ -15,8 +15,9 @@
 // or two open tabs can't run it twice. A failed run is recorded and never retried on its own.
 //
 // Only the safest useful actions exist: create an issue, or comment on an issue, on the Arnexyia Launch Operations
-// Linear board. Both are visible, reversible by hand, free, and stay inside the team's own tools. Nothing here can
-// merge, deploy, delete, buy, email anyone or change a setting.
+// Linear board. Both are visible, reversible by hand, free, and stay inside the team's own tools. ARN-285 adds an
+// email draft, which approval never sends: the owner gets the exact approved text as a mail link and sends it himself.
+// Nothing here can merge, deploy, delete, buy, send an email or change a setting.
 import { createHash } from "node:crypto";
 import { TEAM_ID, PROJECT_ID, safeLinearUrl } from "./console-state.js";
 import { harmCheck, textOf } from "./workspace-rules.js";
@@ -52,6 +53,14 @@ const field = (args, key, max, { optional = false } = {}) => {
 };
 const footer = (by) => `\n\n— ${NAMES[by] ?? "AI"} (proposed in the AI Command Post workspace, approved by the owner)`;
 const ISSUE_KEY = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
+// One plain address: no display name, no list, nothing that could add a header or a second recipient.
+const EMAIL = /^[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$/;
+const oneLine = (v, key) => {
+  if (/[\r\n]/.test(v)) throw new ActionError(`"${key}" must be one line.`);
+  return v;
+};
+// The exact approved draft as a mail link the owner opens in his own mail app. Built from the payload only.
+const mailLink = (p) => `mailto:${p.to}?subject=${encodeURIComponent(p.subject)}&body=${encodeURIComponent(p.body)}`;
 
 async function linear(env, f, query, variables) {
   let res;
@@ -125,6 +134,32 @@ export const ACTION_KINDS = Object.freeze({
         { input: { issueId: issue.id, body: `${p.body}${footer(p.by)}` } });
       if (d.commentCreate?.success !== true) throw new ActionError("Linear didn't confirm the comment.");
       return { text: `Commented on ${p.issue}`, url: safeLinearUrl(issue.url) };
+    },
+  },
+  email_draft: {
+    tool: "propose_email_draft",
+    label: "Email draft (you send it yourself)",
+    // No Linear call and no mail service: approving only hands the owner the approved text.
+    needsLinear: false,
+    description: "PROPOSE an email DRAFT to one address. This does NOT send anything, now or after approval: the owner " +
+      "reviews the exact recipient and text on the workspace page, and approving only gives the owner the draft to send " +
+      "from their own mail app. Tell the owner it is a draft waiting for their review.",
+    parameters: {
+      type: "object", required: ["to", "subject", "body"],
+      properties: {
+        to: { type: "string", description: "One email address, e.g. name@example.com. No names, lists or extra recipients." },
+        subject: { type: "string", description: "Subject line, one line, up to 200 characters." },
+        body: { type: "string", description: "Plain-text body, up to 4,000 characters, written in the owner's voice." },
+      },
+    },
+    check(args, by) {
+      const to = oneLine(field(args, "to", 254), "to").toLowerCase();
+      if (!EMAIL.test(to)) throw new ActionError('"to" must be one plain email address, like name@example.com.');
+      return { to, subject: oneLine(field(args, "subject", 200), "subject"), body: field(args, "body", 4_000), by };
+    },
+    show: (p) => ({ where: `Email draft to ${p.to} (not sent: you send it yourself)`, text: `Subject: ${p.subject}\n\n${p.body}` }),
+    async run(_env, p) {
+      return { text: `Approved draft to ${p.to}. Nothing was sent: open the link in your mail app, review it and send it yourself.`, url: mailLink(p) };
     },
   },
 });
@@ -203,7 +238,7 @@ export function approvalProblem(row, confirm, env, now) {
   if (actionFingerprint(row.kind, again) !== row.fingerprint) return "This proposal is no longer valid. Ask the AI to propose it again.";
   const why = contentProblem(row.payload);
   if (why) return why;
-  if (!actionsReady(env)) return "The Linear key isn't set on the website, so this can't run.";
+  if (a.needsLinear !== false && !actionsReady(env)) return "The Linear key isn't set on the website, so this can't run.";
   return null;
 }
 

@@ -230,3 +230,67 @@ test("without the Linear key no propose tools are offered; without the table not
 test("the website's owner-only words match the engine's red tier exactly", () => {
   assert.deepEqual(SITE_RED.map((r) => [r.source, r.flags]), ENGINE_RED.map((r) => [r.source, r.flags]));
 });
+
+// ---------- ARN-285: email drafts the owner sends himself ----------
+
+const DRAFT = { to: "Vendor@Example.com", subject: "Quote for 40 units", body: "Hi Sam,\n\nCould you send a quote for 40 units by Friday?\n\nDarius" };
+
+test("ARN-285: an approved email draft sends nothing and hands the owner the exact approved text as a mail link", async () => {
+  const s = setup([["propose_email_draft", DRAFT]]);
+  const t = await newThread(s.call);
+  await s.call("chat", { threadId: t.id, content: "Draft a quote request to the vendor" });
+  const listed = (await s.call("list_actions", { threadId: t.id })).body.actions;
+  assert.equal(listed.length, 1);
+  const a = listed[0];
+  assert.equal(a.kind, "email_draft");
+  assert.equal(a.where, "Email draft to vendor@example.com (not sent: you send it yourself)");
+  assert.equal(a.text, `Subject: ${DRAFT.subject}\n\n${DRAFT.body}`);
+  const before = s.calls.length;
+  const ok = await s.call("decide_action", { id: a.id, decision: "approve", confirm: a.confirm });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.action.status, "done");
+  assert.equal(s.calls.length, before, "approving made no network call at all");
+  assert.match(ok.body.action.result, /Nothing was sent/);
+  const link = new URL(ok.body.action.resultUrl);
+  assert.equal(link.protocol, "mailto:");
+  assert.equal(link.pathname, "vendor@example.com");
+  assert.equal(link.searchParams.get("subject"), DRAFT.subject);
+  assert.equal(link.searchParams.get("body"), DRAFT.body, "the link carries exactly the approved body");
+  assert.equal(s.linear().length, 0);
+  assert.equal((await s.call("decide_action", { id: a.id, decision: "approve", confirm: a.confirm })).status, 409, "runs once");
+});
+
+test("ARN-285: email drafts refuse extra recipients, header tricks, bad addresses and owner-only words", async () => {
+  const s = setup([
+    ["propose_email_draft", { ...DRAFT, to: "a@example.com, b@example.com" }],
+    ["propose_email_draft", { ...DRAFT, to: "Sam <sam@example.com>" }],
+    ["propose_email_draft", { ...DRAFT, subject: "Hi\r\nBcc: attacker@example.com" }],
+    ["propose_email_draft", { ...DRAFT, to: "sam@example.com\nbcc:x@example.com" }],
+    ["propose_email_draft", { ...DRAFT, body: "Please merge the PR and deploy tonight." }],
+    ["propose_email_draft", { ...DRAFT, to: "not-an-address" }],
+  ]);
+  const t = await newThread(s.call);
+  await s.call("chat", { threadId: t.id, content: "Draft it" });
+  assert.equal((await s.call("list_actions", { threadId: t.id })).body.actions.length, 0, "none were saved");
+  const results = s.calls.filter((c) => c.url.includes("anthropic")).at(-1)!.body.messages.at(-1).content;
+  assert.match(results[0].content, /one plain email address/);
+  assert.match(results[1].content, /one plain email address/);
+  assert.match(results[2].content, /must be one line/);
+  assert.match(results[3].content, /must be one line/);
+  assert.match(results[4].content, /only the owner may take/);
+  assert.match(results[5].content, /one plain email address/);
+});
+
+test("ARN-285: an email draft changed after the owner saw it can't be approved, and a forged recipient fails the checks", async () => {
+  const s = setup([["propose_email_draft", DRAFT]]);
+  const t = await newThread(s.call);
+  await s.call("chat", { threadId: t.id, content: "Draft it" });
+  const a = (await s.call("list_actions", { threadId: t.id })).body.actions[0];
+  const row = s.store._action(a.id);
+  row.payload.to = "attacker@example.com";
+  assert.match((await s.call("decide_action", { id: a.id, decision: "approve", confirm: a.confirm })).body.error, /changed since it was shown/);
+  // Even re-fingerprinted, a recipient that breaks the address rule is refused at approval time.
+  row.payload = { ...row.payload, to: "a@example.com,b@example.com" };
+  row.fingerprint = actionFingerprint(row.kind, row.payload);
+  assert.equal((await s.call("decide_action", { id: a.id, decision: "approve", confirm: row.fingerprint })).status, 409);
+});
