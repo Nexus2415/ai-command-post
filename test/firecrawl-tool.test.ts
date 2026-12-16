@@ -66,3 +66,30 @@ test("search snippets are cut to one short line, so a long result doesn't bloat 
   assert.ok(r.output.length < 400, `got ${r.output.length} characters`);
   assert.match(r.output, /https:\/\/a\.example/);
 });
+
+test("ARN-283: a scrape records an engine receipt only for real text, never in a dry run", async () => {
+  const { sourcesSection } = await import("../src/tools.ts");
+  for (const dryRun of [true, false]) {
+    const receipts: import("../src/tools.ts").ResearchReceipt[] = [];
+    const f = (async () => new Response(JSON.stringify({ success: true, data: { markdown: "# page", metadata: { statusCode: "200" } } }))) as unknown as typeof fetch;
+    const env: ToolEnv = { firecrawlKey: "fc-test", dryRun, f, researchReceipts: receipts, policy: { allowPullRequests: false, allowedRepos: [] }, comment: async () => {}, requestApproval: async () => {} };
+    await runTool({ tool: "firecrawl.scrape", input: { url: "https://example.com/a" } }, ["firecrawl.scrape"], env);
+    assert.equal(receipts.length, dryRun ? 0 : 1);
+    if (!dryRun) {
+      assert.equal(receipts[0]!.url, "https://example.com/a");
+      assert.equal(receipts[0]!.bytes, 6);
+      assert.equal(receipts[0]!.status, null, "a non-numeric status is not recorded");
+    }
+  }
+  const empty: import("../src/tools.ts").ResearchReceipt[] = [];
+  const f = (async () => new Response(JSON.stringify({ success: true, data: {} }))) as unknown as typeof fetch;
+  await runTool({ tool: "firecrawl.scrape", input: { url: "https://example.com/b" } }, ["firecrawl.scrape"], { firecrawlKey: "k", dryRun: false, f, researchReceipts: empty, policy: { allowPullRequests: false, allowedRepos: [] }, comment: async () => {}, requestApproval: async () => {} });
+  assert.equal(empty.length, 0, "an empty page is not a source");
+
+  assert.equal(sourcesSection([], "No links here.", "task"), "");
+  assert.equal(sourcesSection([], "See https://given.example/x", "Read https://given.example/x"), "", "a link the task supplied is not flagged");
+  const many = Array.from({ length: 12 }, (_, i) => ({ url: `https://s.example/${i}`, readAt: "2026-12-16T00:00:00.000Z", bytes: 1, sha256: "a".repeat(64), status: 200 }));
+  const s = sourcesSection(many, "", "");
+  assert.equal(s.match(/^- https:\/\/s\.example/gm)!.length, 10);
+  assert.match(s, /- …and 2 more$/);
+});
