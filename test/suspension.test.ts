@@ -129,7 +129,7 @@ test("an active, allowed lead still files commands (positive control)", () => {
 
 test("a Gemini API key never produces a runnable Gemini client; other keys still do", () => {
   const clients = buildClients(loadConfig(ALL_KEYS), neverFetch);
-  assert.deepEqual(Object.keys(clients).sort(), ["chatgpt", "claude", "perplexity"]);
+  assert.deepEqual(Object.keys(clients).sort(), ["chatgpt", "claude"], "Perplexity is held until its Agent API rates are in the ledger (ARN-12 B01)");
   assert.deepEqual(Object.keys(buildClients(loadConfig({ GEMINI_API_KEY: "g", ACP_DEFAULT_LEAD: "gemini" }), neverFetch)), []);
 });
 

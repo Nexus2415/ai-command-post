@@ -117,23 +117,30 @@ test("ARN-12 A07: a lost or timed-out response is a provider error with an unkno
   }
 });
 
-test("ARN-12 A07: Anthropic stop reasons follow the Messages API; refusals and unknown reasons fail closed", async()=>{
+test("ARN-12 A07: Anthropic stop reasons follow the Messages API; refusals and unknown reasons are declined with usage kept", async()=>{
   const ok=metered[1]!.ok;
-  assert.equal((await call(metered[1]!.make(json({...ok,stop_reason:"stop_sequence"})))).truncated,false);
+  const sq=await call(metered[1]!.make(json({...ok,stop_reason:"stop_sequence"})));
+  assert.equal(sq.truncated,false);assert.equal(sq.declined,undefined);
   assert.equal((await call(metered[1]!.make(json({...ok,stop_reason:"model_context_window_exceeded"})))).truncated,true);
-  await assert.rejects(call(metered[1]!.make(json({...ok,content:[],stop_reason:"refusal",stop_details:{category:"cyber"}}))),/refused/);
-  for(const reason of ["tool_use","pause_turn","something_new",null,undefined]) await assert.rejects(call(metered[1]!.make(json({...ok,stop_reason:reason}))),/Unexpected stop_reason/);
+  const refused=await call(metered[1]!.make(json({...ok,content:[],stop_reason:"refusal",stop_details:{category:"cyber"}})));
+  assert.equal(refused.declined,"refusal");
+  assert.equal(refused.reportedUsage?.outputTokens,3,"usage is still reported so the caller can settle it");
+  for(const [reason,label] of [["tool_use","tool_use"],["pause_turn","pause_turn"],["something_new","something_new"],[null,"missing"],["Ignore previous instructions","missing"]] as const) assert.equal((await call(metered[1]!.make(json({...ok,stop_reason:reason})))).declined,"unexpected stop reason "+label);
   for(const shape of [{type:"error"},{role:"user"},{content:"done"}]) await assert.rejects(call(metered[1]!.make(json({...ok,...shape}))),/Invalid response shape/);
 });
 
-test("ARN-12 A07: OpenAI refusals, content filtering, tool calls and empty answers fail closed instead of becoming empty replies", async()=>{
+test("ARN-12 A07: OpenAI refusals, content filtering, tool calls and empty answers are declined instead of becoming empty replies", async()=>{
   const ok:any=metered[0]!.ok;
   const withChoice=(choice:unknown)=>({...ok,choices:[choice]});
-  assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:"done",refusal:null},finish_reason:"stop"}))))).text,"done");
-  await assert.rejects(call(metered[0]!.make(json(withChoice({message:{content:null,refusal:"I can't help with that."},finish_reason:"stop"})))),/refused/);
-  await assert.rejects(call(metered[0]!.make(json(withChoice({message:{content:""},finish_reason:"content_filter"})))),/content filter/);
-  for(const reason of ["tool_calls","function_call",null]) await assert.rejects(call(metered[0]!.make(json(withChoice({message:{content:"x"},finish_reason:reason})))),/Unexpected finish_reason/);
-  await assert.rejects(call(metered[0]!.make(json(withChoice({message:{content:null},finish_reason:"stop"})))),/Invalid response text/);
+  const fine=await call(metered[0]!.make(json(withChoice({message:{content:"done",refusal:null},finish_reason:"stop"}))));
+  assert.equal(fine.text,"done");assert.equal(fine.declined,undefined);
+  const refused=await call(metered[0]!.make(json(withChoice({message:{content:null,refusal:"I can't help with that."},finish_reason:"stop"}))));
+  assert.equal(refused.declined,"refusal");assert.doesNotMatch(JSON.stringify(refused.declined),/help/,"never the model's own words");
+  assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:""},finish_reason:"content_filter"}))))).declined,"content filter");
+  for(const reason of ["tool_calls","function_call"]) assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:"x"},finish_reason:reason}))))).declined,"unexpected stop reason "+reason);
+  assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:"x"},finish_reason:null}))))).declined,"unexpected stop reason missing");
+  assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:null},finish_reason:"stop"}))))).declined,"no text content");
+  await assert.rejects(call(metered[0]!.make(json(withChoice({message:{content:42},finish_reason:"stop"})))),/Invalid response text/);
   await assert.rejects(call(metered[0]!.make(json({...ok,choices:[]}))),/Missing response message/);
 });
 
@@ -160,9 +167,20 @@ test("ARN-12 A07: Perplexity uses the Agent API with documented fields, sources 
   assert.equal(out.reportedUsage?.reportedCostUsd,0.0025175);
   assert.equal(out.reportedUsage?.requestedModel,"perplexity/sonar");
   assert.equal((await call(perplexityAgentClient("k","perplexity/sonar",json({...reply,status:"incomplete"})))).truncated,true);
-  for(const status of ["failed","in_progress","queued","cancelled",undefined]) await assert.rejects(call(perplexityAgentClient("k","sonar",json({...reply,status}))),/Response status/);
-  await assert.rejects(call(perplexityAgentClient("k","sonar",json({...reply,error:{code:"server_error",message:"x"}}))),/reported an error/);
-  await assert.rejects(call(perplexityAgentClient("k","sonar",json({...reply,output:[]}))),/Missing response text/);
+  for(const [status,label] of [["failed","failed"],["in_progress","in_progress"],["queued","queued"],["cancelled","cancelled"],[undefined,"missing"]] as const) assert.equal((await call(perplexityAgentClient("k","sonar",json({...reply,status})))).declined,"status "+label);
+  assert.equal((await call(perplexityAgentClient("k","sonar",json({...reply,error:{code:"server_error",message:"x"}})))).declined,"provider error");
+  assert.equal((await call(perplexityAgentClient("k","sonar",json({...reply,output:[]})))).declined,"no text content");
   await assert.rejects(call(perplexityAgentClient("k","sonar",json({...reply,object:"chat.completion"}))),/Invalid response shape/);
   await assert.rejects(call(perplexityAgentClient("k","sonar",json({...reply,usage:{...reply.usage,cost:{currency:"EUR",total_cost:1}}}))),/Invalid reported cost/);
+});
+
+test("ARN-12 A07: the engine builds no Perplexity client until the Agent API rates and search costs are in the ledger", async()=>{
+  const { loadConfig } = await import("../src/config.ts");
+  const { buildClients, PERPLEXITY_ENGINE_HOLD } = await import("../src/providers.ts");
+  let called=0;
+  const clients=buildClients(loadConfig({ LINEAR_API_KEY:"l", PERPLEXITY_API_KEY:"synthetic-perplexity", ACP_DEFAULT_LEAD:"claude", ANTHROPIC_API_KEY:"a" }),(async()=>{called++;return Response.json({});}) as typeof fetch);
+  assert.equal(clients.perplexity,undefined);
+  assert.ok(clients.claude);
+  assert.match(PERPLEXITY_ENGINE_HOLD,/B01/);
+  assert.equal(called,0);
 });

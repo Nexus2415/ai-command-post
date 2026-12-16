@@ -385,6 +385,9 @@ async function callModel(
   // ARN-205: one line per call so caching's saving is measurable from the run log (estimate vs the provider's report).
   const u = r.reportedUsage;
   if (u) console.log(`[usage] ${issue.identifier}${member ? ` ${member.id}` : ""}: in ${u.totalInputTokens} (cache read ${u.cacheReadTokens ?? 0}, write ${u.cacheWriteTokens ?? 0}), out ${u.outputTokens}; estimated $${reserved.usd.toFixed(4)}, real $${settled?.reportedUsd?.toFixed(4) ?? "?"}`);
+  // ARN-12 A07: a refusal, filtered reply or unexpected stop is settled above but never used as a reply. It fails like a
+  // malformed response (a permanent provider error, never replayed). Only the fixed classification is shown.
+  if (r.declined) throw new ProviderError(r.reportedUsage?.provider ?? agent, 200, `gave no usable reply (${r.declined})`);
   if (meta) meta.truncated = r.truncated === true;
   return r.text;
 }

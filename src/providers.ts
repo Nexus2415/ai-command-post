@@ -35,6 +35,13 @@ export interface ChatResult {
   outputTokens: number;
   /** True when the provider stopped because the reply hit the output-token limit, so the text is cut off. */
   truncated?: boolean;
+  /**
+   * ARN-12 A07: the provider answered and reported usage (still settled by the caller) but gave no usable reply: a
+   * refusal, a content filter, a stop the engine never asks for, or an unfinished Agent API status. A short fixed
+   * classification, never provider or model text. The caller must not use `text` when this is set (callModel turns it
+   * into a permanent provider error, never replayed).
+   */
+  declined?: string;
 }
 
 export interface ModelClient {
@@ -156,17 +163,21 @@ function splitSystem(messages: ChatMessage[]): { system: string; rest: ChatMessa
   return { system, rest: messages.filter((m) => m.role !== "system") };
 }
 
+type Outcome = { truncated: boolean; declined?: string };
+// A provider's stop value, shown only when it is a plain short label; never provider or model text.
+const reasonLabel = (value: unknown): string => typeof value === "string" && /^[a-z_]{1,40}$/.test(value) ? value : "missing";
+const withDeclined = (o: Outcome) => ({ truncated: o.truncated, ...(o.declined ? { declined: o.declined } : {}) });
+
 /**
  * ARN-12 A07: stop reasons from the Messages API reference (platform.claude.com, "Stop reasons and fallback", read
  * 2026-12-16). The engine sends no tools, so tool_use and pause_turn are not expected. A refusal arrives as HTTP 200
- * and is not an answer; anything unlisted fails closed rather than being read as a finished reply. Returns truncated.
+ * and is not an answer; anything unlisted is declined rather than read as a finished reply.
  */
-function anthropicStop(j: any): boolean {
-  const reason = j.stop_reason;
-  if (reason === "end_turn" || reason === "stop_sequence") return false;
-  if (reason === "max_tokens" || reason === "model_context_window_exceeded") return true;
-  if (reason === "refusal") throw new ProviderError("anthropic", 200, "Model refused the request (stop_reason refusal)");
-  throw new ProviderError("anthropic", 200, "Unexpected stop_reason " + JSON.stringify(reason ?? null).slice(0, 60));
+function anthropicStop(reason: unknown): Outcome {
+  if (reason === "end_turn" || reason === "stop_sequence") return { truncated: false };
+  if (reason === "max_tokens" || reason === "model_context_window_exceeded") return { truncated: true };
+  if (reason === "refusal") return { truncated: false, declined: "refusal" };
+  return { truncated: false, declined: `unexpected stop reason ${reasonLabel(reason)}` };
 }
 
 export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch): ModelClient {
@@ -185,10 +196,8 @@ export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch)
       );
       if (j?.type !== "message" || j?.role !== "assistant" || !Array.isArray(j.content)) throw new ProviderError("anthropic", 200, "Invalid response shape");
       const reportedUsage = observedUsage("anthropic", model, j, maxOutputTokens);
-      const truncated = anthropicStop(j);
-      const text = j.content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("");
-      if (typeof text !== "string") throw new ProviderError("anthropic", 200, "Invalid response text");
-      return { text, inputTokens: reportedUsage.totalInputTokens, outputTokens: reportedUsage.outputTokens, reportedUsage, truncated };
+      const text = j.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("");
+      return { text, inputTokens: reportedUsage.totalInputTokens, outputTokens: reportedUsage.outputTokens, reportedUsage, ...withDeclined(anthropicStop(j.stop_reason)) };
     },
   };
 }
@@ -197,18 +206,21 @@ export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch)
  * ARN-12 A07: the first choice of a Chat Completions answer (developers.openai.com chat completion object, read
  * 2026-12-16). finish_reason is stop, length, tool_calls, content_filter or the deprecated function_call. The engine
  * sends no tools, and a refusal or a filtered reply is not an answer, so only stop and length are accepted. A missing
- * message, missing text or a non-empty `refusal` fails closed instead of becoming an empty reply.
+ * message or non-text content fails as malformed; a refusal, null content or another stop is declined.
  */
-function chatCompletionsAnswer(provider: string, j: any): { text: string; truncated: boolean } {
+function chatCompletionsAnswer(provider: string, j: any): Outcome & { text: string } {
   const choice = Array.isArray(j?.choices) ? j.choices[0] : undefined;
   const message = choice?.message;
   if (!message || typeof message !== "object") throw new ProviderError(provider, 200, "Missing response message");
-  if (typeof message.refusal === "string" && message.refusal.trim()) throw new ProviderError(provider, 200, "Model refused the request (message.refusal)");
+  const content = message.content;
+  if (content != null && typeof content !== "string") throw new ProviderError(provider, 200, "Invalid response text");
+  const text: string = content ?? "";
+  if (typeof message.refusal === "string" && message.refusal.trim()) return { text, truncated: false, declined: "refusal" };
   const reason = choice.finish_reason;
-  if (reason === "content_filter") throw new ProviderError(provider, 200, "Reply withheld by the provider's content filter (finish_reason content_filter)");
-  if (reason !== "stop" && reason !== "length") throw new ProviderError(provider, 200, "Unexpected finish_reason " + JSON.stringify(reason ?? null).slice(0, 60));
-  if (typeof message.content !== "string") throw new ProviderError(provider, 200, "Invalid response text");
-  return { text: message.content, truncated: reason === "length" };
+  if (reason === "content_filter") return { text, truncated: false, declined: "content filter" };
+  if (reason !== "stop" && reason !== "length") return { text, truncated: false, declined: `unexpected stop reason ${reasonLabel(reason)}` };
+  if (content == null) return { text, truncated: false, declined: "no text content" };
+  return { text, truncated: reason === "length" };
 }
 
 /** OpenAI speaks the chat-completions shape. Perplexity moved to its Agent API (perplexityAgentClient). */
@@ -219,7 +231,7 @@ export function chatCompletionsClient(provider: string, baseUrl: string, apiKey:
       body[provider === "openai" ? "max_completion_tokens" : "max_tokens"] = maxOutputTokens;
       const j = await postJson(f, provider, `${baseUrl}/chat/completions`, { authorization: `Bearer ${apiKey}` }, body);
       const reportedUsage = observedUsage(provider, model, j, maxOutputTokens);
-      const { text, truncated } = chatCompletionsAnswer(provider, j);
+      const { text, ...outcome } = chatCompletionsAnswer(provider, j);
       const citations: string[] = Array.isArray(j.citations) ? j.citations : [];
       const withCites = citations.length ? `${text}\n\nSources:\n${citations.map((c) => `- ${c}`).join("\n")}` : text;
       return {
@@ -227,7 +239,7 @@ export function chatCompletionsClient(provider: string, baseUrl: string, apiKey:
         inputTokens: reportedUsage.totalInputTokens,
         outputTokens: reportedUsage.outputTokens,
         reportedUsage,
-        truncated,
+        ...withDeclined(outcome),
       };
     },
   };
@@ -298,19 +310,22 @@ export function perplexityAgentClient(apiKey: string, model: string, f: Fetch = 
       });
       if (j?.object !== "response" || !Array.isArray(j.output)) throw new ProviderError("perplexity", 200, "Invalid response shape");
       const reportedUsage = agentUsage(agentModel, j, maxOutputTokens);
-      if (j.error != null) throw new ProviderError("perplexity", 200, "Provider reported an error: " + String(j.error?.code ?? j.error?.message ?? "unknown").slice(0, 120));
-      // incomplete: the answer stopped early (for example at max_output_tokens); anything but completed is not an answer.
-      if (j.status !== "completed" && j.status !== "incomplete") throw new ProviderError("perplexity", 200, "Response status " + JSON.stringify(j.status ?? null).slice(0, 40));
       const parts = j.output.filter((o: any) => o?.type === "message").flatMap((o: any) => Array.isArray(o.content) ? o.content : []);
-      const text = parts.filter((p: any) => p?.type === "output_text").map((p: any) => p.text).join("");
-      if (typeof text !== "string" || (j.status === "completed" && !text)) throw new ProviderError("perplexity", 200, "Missing response text");
+      const text: string = parts.filter((p: any) => p?.type === "output_text" && typeof p.text === "string").map((p: any) => p.text).join("");
+      // incomplete: the answer stopped early (for example at max_output_tokens). A reported error, any other
+      // unfinished status or a finished answer with no text is declined (usage still settled), never an empty reply.
+      const outcome: Outcome = j.error != null ? { truncated: false, declined: "provider error" }
+        : j.status === "incomplete" ? { truncated: true }
+        : j.status !== "completed" ? { truncated: false, declined: `status ${reasonLabel(j.status)}` }
+        : !text ? { truncated: false, declined: "no text content" }
+        : { truncated: false };
       const sources = agentSources(j.output);
       return {
         text: sources.length ? `${text}\n\nSources:\n${sources.map((c) => `- ${c}`).join("\n")}` : text,
         inputTokens: reportedUsage.totalInputTokens,
         outputTokens: reportedUsage.outputTokens,
         reportedUsage,
-        truncated: j.status === "incomplete",
+        ...withDeclined(outcome),
       };
     },
   };
@@ -344,6 +359,15 @@ export function geminiClient(apiKey: string, model: string, f: Fetch = fetch): M
 }
 
 /**
+ * ARN-12 A07 review: the engine builds no Perplexity client yet, even with a key. The Agent API bills Sonar at
+ * $0.25 / $2.50 per million tokens plus each search as a tool call, but the ledger (src/budget.ts) still reserves and
+ * settles at the old $1 / $1 plus $0.012 per request, so a call could cost more than it reserved and the excess would
+ * go unrecorded. The hold lifts only in the change that brings owner-approved Agent API rates, including search
+ * costs, into reservation and settlement (ARN-12 B01).
+ */
+export const PERPLEXITY_ENGINE_HOLD = "Perplexity held: its Agent API rates and search costs are not yet in the ledger (ARN-12 B01)";
+
+/**
  * Builds a client for each agent whose API key is present. Missing keys simply leave that agent offline.
  * Suspended agents (ARN-115) get no client even when their key is present, so they can never be called.
  */
@@ -355,6 +379,6 @@ export function buildClients(cfg: Config, f: Fetch = fetch): Partial<Record<Agen
   add("claude", cfg.keys.anthropic, (k) => anthropicClient(k, cfg.models.claude, f));
   add("chatgpt", cfg.keys.openai, (k) => chatCompletionsClient("openai", "https://api.openai.com/v1", k, cfg.models.chatgpt, f));
   add("gemini", cfg.keys.gemini, (k) => geminiClient(k, cfg.models.gemini, f));
-  add("perplexity", cfg.keys.perplexity, (k) => perplexityAgentClient(k, cfg.models.perplexity, f));
+  if (cfg.keys.perplexity && !isSuspended("perplexity")) console.log(`[providers] ${PERPLEXITY_ENGINE_HOLD}; no client built.`);
   return out;
 }
