@@ -65,9 +65,16 @@ function ooxml(data: Buffer): { parts: string[]; texts: string[] } {
   return JSON.parse(r.stdout);
 }
 
-const has = (cmd: string) => spawnSync(cmd, ["--version"], { encoding: "utf8" }).status === 0;
-const HAS_PDFTOTEXT = spawnSync("pdftotext", ["-v"], { encoding: "utf8" }).error === undefined;
-const HAS_SOFFICE = has("soffice");
+// A reader counts as missing only when its executable isn't found (ENOENT). Any other probe failure means it is
+// installed but broken, which must fail the qualification, never skip it.
+function installed(cmd: string, args: string[]): boolean {
+  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 60_000 });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return false;
+  assert.ok(!r.error && r.status === 0, `${cmd} is installed but its version probe failed: ${r.error?.message ?? r.stderr}`);
+  return true;
+}
+const HAS_PDFTOTEXT = installed("pdftotext", ["-v"]);
+const HAS_SOFFICE = installed("soffice", ["--version"]);
 
 function withDir<T>(fn: (dir: string) => T): T {
   const dir = mkdtempSync(join(tmpdir(), "acp-a08-"));
