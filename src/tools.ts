@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { maySelfMerge, SELF_MERGE_REPO } from "./self-merge.ts";
 import { decide, type PolicyContext } from "./policy.ts";
 import type { DocumentCapability, DocumentReceipt } from "./document-deliverable.ts";
@@ -16,6 +17,20 @@ export interface ToolResult {
 
 /** Web searches one task may make: 10 searches = 20 Firecrawl credits at most (page reads are 1 credit each, bounded by ACP_MAX_STEPS). ARN-218 showed 5 was too few to cover 5 marketplaces. */
 export const SEARCHES_PER_TASK = 10;
+
+/**
+ * ARN-283 (ARN-12 A09): what the engine itself saw a task read. Recorded by firecrawl.scrape, never by the model, so a
+ * result can show which sources were actually opened, when, and exactly what text came back (its SHA-256).
+ */
+export interface ResearchReceipt {
+  url: string;
+  readAt: string;
+  bytes: number;
+  sha256: string;
+  /** HTTP status the scraper reported for the page, when it gave one. */
+  status: number | null;
+}
+const MAX_LISTED_SOURCES = 10;
 
 export interface ToolEnv {
   githubToken?: string;
@@ -43,6 +58,8 @@ export interface ToolEnv {
    * a confused agent can't drain the Firecrawl credits (2 credits a search; the free plan has 1,000 a month).
    */
   searchesLeft?: number;
+  /** ARN-283: pages this task actually read, in order. The engine sets a fresh list per task and attempt. */
+  researchReceipts?: ResearchReceipt[];
   f?: Fetch;
   /**
    * acp/ branches this task opened in this run (ARN-149). github.update_pull_request writes only to these, so an AI
@@ -716,7 +733,18 @@ const HANDLERS: Record<string, (input: Record<string, unknown>, env: ToolEnv) =>
     }
     if (env.dryRun) return `DRY RUN: would fetch ${url}`;
     const j = await firecrawl(env, "/v2/scrape", { url, formats: ["markdown"], onlyMainContent: true });
-    return j.data?.markdown ?? "";
+    const markdown = typeof j.data?.markdown === "string" ? j.data.markdown : "";
+    if (markdown && env.researchReceipts) {
+      const code = j.data?.metadata?.statusCode;
+      env.researchReceipts.push({
+        url,
+        readAt: new Date().toISOString(),
+        bytes: Buffer.byteLength(markdown, "utf8"),
+        sha256: createHash("sha256").update(markdown, "utf8").digest("hex"),
+        status: Number.isSafeInteger(code) && code >= 100 && code <= 599 ? code : null,
+      });
+    }
+    return markdown;
   },
   async "document.create"(input, env) {
     if (!env.document || env.dryRun) throw new Error("Private document capability unavailable");
@@ -776,6 +804,27 @@ export const TOOL_DOCS: Record<string, string> = {
   "vercel.list_deployments": '{"project?":"name or id","teamId?":"team_...","limit?":10} — list recent Vercel deployments (read-only)',
   "vercel.deployment_status": '{"id":"dpl_... or url","teamId?":"team_..."} — state and error of one deployment (read-only)',
 };
+
+/**
+ * ARN-283: the engine's own account of a task's sources, appended to its result comment. Built only from receipts, so a
+ * report cannot claim a page was read when it was not. Web links the report cites with no receipt, that the task itself
+ * did not supply, are labelled as such; repository and issue links (GitHub, Linear) are artifacts, not sources.
+ */
+export function sourcesSection(receipts: readonly ResearchReceipt[], report: string, taskText: string): string {
+  const read = new Set(receipts.map((r) => r.url));
+  const given = new Set(urlsIn(taskText));
+  const artifact = (u: string) => /^https:\/\/(?:[a-z0-9-]+\.)*(?:github\.com|linear\.app)(?:[/:?#]|$)/i.test(u);
+  const unread = [...new Set(urlsIn(report))].filter((u) => !read.has(u) && !given.has(u) && !artifact(u));
+  const list = (items: string[]) => items.slice(0, MAX_LISTED_SOURCES).join("\n") + (items.length > MAX_LISTED_SOURCES ? `\n- …and ${items.length - MAX_LISTED_SOURCES} more` : "");
+  let out = "";
+  if (receipts.length) {
+    out += `\n\nSources read (engine receipts):\n${list(receipts.map((r) => `- ${r.url} — read ${r.readAt}; ${r.bytes} bytes; SHA-256 ${r.sha256}${r.status === null ? "" : `; HTTP ${r.status}`}`))}`;
+  }
+  if (unread.length) {
+    out += `\n\nCited without an engine receipt (not opened by this task):\n${list(unread.map((u) => `- ${u}`))}`;
+  }
+  return out;
+}
 
 export function currentDocumentReceipt(env: ToolEnv): DocumentReceipt | undefined { return env.documentReceipt; }
 
