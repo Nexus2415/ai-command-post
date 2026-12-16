@@ -54,13 +54,14 @@ const field = (args, key, max, { optional = false } = {}) => {
 const footer = (by) => `\n\n— ${NAMES[by] ?? "AI"} (proposed in the AI Command Post workspace, approved by the owner)`;
 const ISSUE_KEY = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
 // One plain address: no display name, no list, nothing that could add a header or a second recipient.
-const EMAIL = /^[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$/;
+// No % in the address: a mail link would read it as an escape and could become a different recipient (RFC 6068 §2).
+const EMAIL = /^[A-Za-z0-9._+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$/;
 const oneLine = (v, key) => {
   if (/[\r\n]/.test(v)) throw new ActionError(`"${key}" must be one line.`);
   return v;
 };
 // The exact approved draft as a mail link the owner opens in his own mail app. Built from the payload only.
-const mailLink = (p) => `mailto:${p.to}?subject=${encodeURIComponent(p.subject)}&body=${encodeURIComponent(p.body)}`;
+const mailLink = (p) => `mailto:${p.to.split("@").map(encodeURIComponent).join("@")}?subject=${encodeURIComponent(p.subject)}&body=${encodeURIComponent(p.body)}`;
 
 async function linear(env, f, query, variables) {
   let res;

@@ -253,7 +253,7 @@ test("ARN-285: an approved email draft sends nothing and hands the owner the exa
   assert.match(ok.body.action.result, /Nothing was sent/);
   const link = new URL(ok.body.action.resultUrl);
   assert.equal(link.protocol, "mailto:");
-  assert.equal(link.pathname, "vendor@example.com");
+  assert.equal(decodeURIComponent(link.pathname), "vendor@example.com", "the link's recipient is exactly the approved one");
   assert.equal(link.searchParams.get("subject"), DRAFT.subject);
   assert.equal(link.searchParams.get("body"), DRAFT.body, "the link carries exactly the approved body");
   assert.equal(s.linear().length, 0);
@@ -268,6 +268,8 @@ test("ARN-285: email drafts refuse extra recipients, header tricks, bad addresse
     ["propose_email_draft", { ...DRAFT, to: "sam@example.com\nbcc:x@example.com" }],
     ["propose_email_draft", { ...DRAFT, body: "Please merge the PR and deploy tonight." }],
     ["propose_email_draft", { ...DRAFT, to: "not-an-address" }],
+    ["propose_email_draft", { ...DRAFT, to: "user%41@example.com" }],
+    ["propose_email_draft", { ...DRAFT, to: "user%0d%0abcc@example.com" }],
   ]);
   const t = await newThread(s.call);
   await s.call("chat", { threadId: t.id, content: "Draft it" });
@@ -279,6 +281,8 @@ test("ARN-285: email drafts refuse extra recipients, header tricks, bad addresse
   assert.match(results[3].content, /must be one line/);
   assert.match(results[4].content, /only the owner may take/);
   assert.match(results[5].content, /one plain email address/);
+  assert.match(results[6].content, /one plain email address/, "a % escape could turn into another recipient in the link");
+  assert.match(results[7].content, /one plain email address/);
 });
 
 test("ARN-285: an email draft changed after the owner saw it can't be approved, and a forged recipient fails the checks", async () => {
