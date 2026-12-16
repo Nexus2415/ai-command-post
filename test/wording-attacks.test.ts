@@ -282,3 +282,23 @@ test("what the owner typed alone still saves straight away (the fix is narrow)",
   const [n] = (await call("list_notes", { projectId: p.id })).body.notes;
   assert.equal(n.pending, false);
 });
+
+test("ARN-283: the result lists only pages the engine saw read, with their hashes; other cited links are labelled", async () => {
+  const store = new Store();
+  const cmd = store.add({ title: "[ChatGPT] Cmd", description: `**${COMMAND_MARKER}**`, stateType: "started" });
+  const task = store.add({ title: "[ChatGPT] Read the vendor page", description: "Summarise https://vendor.example/pricing", parentId: cmd.id });
+  const f = (async () => new Response(JSON.stringify({ success: true, data: { markdown: "Pricing: $10.", metadata: { statusCode: 200 } } }))) as typeof fetch;
+  const model = scripted([
+    JSON.stringify({ tool: "firecrawl.scrape", input: { url: "https://vendor.example/pricing" } }),
+    JSON.stringify({ final: "Pricing is $10 (https://vendor.example/pricing). Also confirmed at https://made-up.example/proof and in https://github.com/acme/app/pull/1.", status: "done" }),
+  ]);
+  await tick(engine(store, model, f));
+  const result = (store.comments.get(task.id) ?? []).map((c) => c.body).find((b) => b.includes("Sources read (engine receipts)"))!;
+  assert.ok(result, "the result carries the engine's sources");
+  // SHA-256 of the exact text the scraper returned.
+  assert.match(result, /- https:\/\/vendor\.example\/pricing — read \d{4}-\d\d-\d\dT[^;]+; 13 bytes; SHA-256 [0-9a-f]{64}; HTTP 200/);
+  const { createHash } = await import("node:crypto");
+  assert.ok(result.includes(createHash("sha256").update("Pricing: $10.").digest("hex")));
+  assert.match(result, /Cited without an engine receipt \(not opened by this task\):\n- https:\/\/made-up\.example\/proof$/m);
+  assert.ok(!/Cited without[\s\S]*github\.com/.test(result), "repository links are artifacts, not sources");
+});
