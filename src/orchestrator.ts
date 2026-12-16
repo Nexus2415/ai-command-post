@@ -24,7 +24,7 @@ import { maySelfMerge } from "./self-merge.ts";
 import { goalDescription, goalRecord, goalsUsed, isObjective, nextStepFrom, OBJECTIVE_DONE_MARKER, OBJECTIVE_PAUSED_MARKER, OBJECTIVE_RUN_MARKER, objectiveOf, recordedGoals, recordsForLead } from "./objectives.ts";
 import { documentFormat } from "./document-linear.ts";
 import { followUp, linkFor, precheck, titleLink, type ReviewLink } from "./review-loop.ts";
-import { isGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
+import { isGoal, isVisualGoal, orderedSteps, PAUSED_MARKER, progressLine, RUN_MARKER, runsUsed, stepContext, stepFinished, stepGate } from "./goals.ts";
 
 const RETRY_MARKER = "ACP retry";
 const MAX_PROVIDER_RETRIES = 3;
@@ -84,6 +84,8 @@ export interface Deps {
   /** Required by the production CLI, using the existing durable Linear ledger. Synthetic stores can omit it. */
   ledgerCheckpoint?: LedgerCheckpoint;
   toolEnv: (issue: Issue) => ToolEnv;
+  /** ARN-164 synthetic only. An explicit trusted test lookup, never a parsed Linear description. */
+  visualScope?: (goalId: string) => Promise<{goalId:string;repository:string;syntheticOnly:true;expiresAt:number}|null>;
   log?: (line: string) => void;
   /** The site's Stop everything switch (src/stop-switch.ts), read before every run, model call and tool call. */
   halt?: StopCheck;
@@ -458,6 +460,8 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
   const active = activeLead(d, cmd);
   const note = active.lead === lead ? active.note : "";
   const goal = isGoal(cmd);
+  const scopeRepo = isVisualGoal(cmd) ? await visualRepository(d,cmd) : undefined;
+  if (isVisualGoal(cmd) && !scopeRepo) { report.waiting.push(`${cmd.identifier}: verified visual scope unavailable`); return; }
   const limit = goal ? Math.min(MAX_SUBTASKS, d.cfg.goalMaxTasks) : MAX_SUBTASKS;
   const messages: ChatMessage[] = [
     {
@@ -474,8 +478,10 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
     return;
   }
   if (goal && !(await startGoalRun(d, cmd, lead, messages, `${AGENTS[lead].name} plans the first steps`, [], report))) return;
+  if (scopeRepo && await visualRepository(d,cmd)!==scopeRepo) { report.waiting.push(`${cmd.identifier}: verified visual scope unavailable`); return; }
   const meta: { truncated?: boolean } = {};
   const out = await callModel(d, lead, cmd, messages, PLAN_TOKENS, meta, undefined, undefined, ONE_SHOT);
+  if (scopeRepo && await visualRepository(d,cmd)!==scopeRepo) { report.waiting.push(`${cmd.identifier}: verified visual scope unavailable`); return; }
   if (typeof out !== "string") {
     report.waiting.push(`${cmd.identifier}: lead ${AGENTS[lead].name} cannot plan (${out.blocked})`);
     return;
@@ -712,6 +718,8 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
     report.waiting.push(`${goal.identifier}: goal paused, a step was blocked`);
     return;
   }
+  const scopeRepo = isVisualGoal(goal) ? await visualRepository(d,goal) : undefined;
+  if (isVisualGoal(goal) && !scopeRepo) { report.waiting.push(`${goal.identifier}: verified visual scope unavailable`); return; }
   const room = Math.min(MAX_SUBTASKS, d.cfg.goalMaxTasks - steps.length);
   const messages: ChatMessage[] = [
     { role: "system", content: goalPlanPrompt(d, lead, Math.max(room, 0), true) },
@@ -719,7 +727,9 @@ async function reviewGoal(d: Deps, goal: Issue, lead: AgentKey, steps: Issue[], 
   ];
   messages[1]!.content += referenceContext(d, goal);
   if (!(await startGoalRun(d, goal, lead, messages, `${AGENTS[lead].name} reviews the results`, steps, report))) return;
+  if (scopeRepo && await visualRepository(d,goal)!==scopeRepo) { report.waiting.push(`${goal.identifier}: verified visual scope unavailable`); return; }
   const out = await callModel(d, lead, goal, messages, PLAN_TOKENS, undefined, undefined, undefined, ONE_SHOT);
+  if (scopeRepo && await visualRepository(d,goal)!==scopeRepo) { report.waiting.push(`${goal.identifier}: verified visual scope unavailable`); return; }
   if (typeof out !== "string") {
     report.waiting.push(`${goal.identifier}: lead cannot review the goal (${out.blocked})`);
     return;
@@ -785,7 +795,15 @@ async function withImages(d: Deps, linkedFrom: string, content: string): Promise
 }
 
 /** One agent works one task with tools until it reports a result. */
-export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; knowledgeParent?: Issue; holdForMerge?: string; recovery?: Stranded; goal?: { id: string; identifier: string; stepCount: number }; member?: RosterAgent } = {}): Promise<void> {
+async function visualRepository(d: Deps, goal: Issue): Promise<string | null> {
+  try {
+    const s = await d.visualScope?.(goal.id);
+    if (!s || s.goalId !== goal.id || s.syntheticOnly !== true || !Number.isSafeInteger(s.expiresAt) || s.expiresAt <= (d.now ?? Date.now)() || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(s.repository) || [".",".."].includes(s.repository.split("/")[1]!) || !d.toolEnv(goal).policy.allowedRepos.includes(s.repository)) return null;
+    return s.repository;
+  } catch { return null; }
+}
+
+export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickReport, opts: { context?: string; knowledgeParent?: Issue; holdForMerge?: string; recovery?: Stranded; goal?: { id: string; identifier: string; stepCount: number }; member?: RosterAgent; visualGoal?: Issue } = {}): Promise<void> {
   // A squadron agent works as itself (name, role) on its model, with only the tools its record allows (src/roster.ts).
   const member = opts.member && opts.member.runsOn === agent ? opts.member : undefined;
   const base = AGENTS[agent];
@@ -794,6 +812,16 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   const env: ToolEnv = { ...d.toolEnv(task), taskIdentifier: task.identifier, allowedUrls: new Set(urlsIn(`${task.title}\n${task.description}`)), searchesLeft: SEARCHES_PER_TASK, openedBranches: new Set(), openedPullRequests: [] };
   if (env.document?.taskId !== task.id) env.document = undefined;
   env.documentReceipt = undefined; // Never borrow a receipt from an earlier attempt.
+  const visualRepo = opts.visualGoal ? await visualRepository(d, opts.visualGoal) : undefined;
+  if (opts.visualGoal && (!visualRepo || !env.policy.allowedRepos.includes(visualRepo))) {
+    report.waiting.push(`${task.identifier}: verified visual scope unavailable`); return;
+  }
+  if (visualRepo) {
+    env.policy = {...env.policy, allowedRepos:[visualRepo]};
+    // Private visual jobs have no arbitrary egress; only existing scoped GitHub tools and task comments.
+    env.allowedUrls = new Set();
+  }
+  const visualCurrent = async () => !opts.visualGoal || await visualRepository(d, opts.visualGoal) === visualRepo;
   // A review or fix task in the review loop (src/review-loop.ts) is known only by the engine's signed link on it.
   // A fix may write to the one branch its link names: the pull request it is fixing, never another.
   let loop: ReviewLink | null = null;
@@ -803,7 +831,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
   }
   // Only offer tools whose credentials are configured, so a worker never plans around a tool that can't run.
   const tools = profile.tools.filter(
-    (t) => TOOL_DOCS[t] && (t !== "document.create" || !!env.document && !env.dryRun) && !(t.startsWith("firecrawl.") && !env.firecrawlKey) && !(t.startsWith("github.") && !env.githubToken && !env.githubAuth) && !(t.startsWith("vercel.") && !env.vercelToken),
+    (t) => TOOL_DOCS[t] && (t !== "document.create" || !!env.document && !env.dryRun) && (!visualRepo || t.startsWith("github.") || t === "linear.comment") && !(t.startsWith("firecrawl.") && !env.firecrawlKey) && !(t.startsWith("github.") && !env.githubToken && !env.githubAuth) && !(t.startsWith("vercel.") && !env.vercelToken),
   );
   // A coder's PR counts as done only with its checks green (ARN-149): proof, not a claim.
   const maxOut = stepTokensFor(agent);
@@ -919,7 +947,8 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     const meta: { truncated?: boolean } = {};
     let out: string | { blocked: string };
     try {
-      out = preset ?? await callModel(d, agent, task, messages, maxOut, meta, () => mark("step", step), member);
+      // The visual scope is rechecked before every model reply, a review precheck verdict included.
+      out = !await visualCurrent() ? { blocked: "verified visual scope unavailable" } : (preset ?? await callModel(d, agent, task, messages, maxOut, meta, () => mark("step", step), member));
       preset = null;
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
@@ -949,6 +978,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
       report.worked.push(`${task.identifier} blocked after tool call`);
       return;
     }
+    if (!await visualCurrent()) out = {blocked:"verified visual scope unavailable"};
     if (typeof out !== "string") {
       // A model call refused before it ran (budget cap, Stop everything): nothing happened, the task goes back.
       if (!toolCallAttempted) {
@@ -1049,7 +1079,7 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     if (j && typeof j["tool"] === "string") {
       const call: ToolCall = { tool: j["tool"], input: (j["input"] as Record<string, unknown>) ?? {} };
       // Stop everything is checked again at the tool boundary, so a switch pressed mid-task stops the next side effect.
-      const stop = await haltReason(d.halt);
+      const stop = await haltReason(d.halt) ?? (!await visualCurrent() ? "verified visual scope unavailable" : null);
       if (stop) {
         if (!toolCallAttempted) {
           await d.store.setState(task.id, d.cfg.linearTeamKey, "unstarted");
@@ -1325,6 +1355,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
   for (const cmd of newCommands) {
     try {
       {
+        if (isVisualGoal(cmd) && !await visualRepository(d,cmd)) { report.waiting.push(`${cmd.identifier}: verified visual scope unavailable`); continue; }
         const lead = await commandLead(d, cmd, report, cmd.description + referenceContext(d, cmd));
         if (lead) await plan(d, cmd, lead, report);
       }
@@ -1406,6 +1437,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
     try {
       const parent = t.parentId ? byId.get(t.parentId) : undefined;
       if (parent && isGoal(parent)) {
+        if (isVisualGoal(parent) && !await visualRepository(d,parent)) { report.waiting.push(`${t.identifier}: verified visual scope unavailable`); continue; }
         const steps = orderedSteps(parent, byId);
         const earlier = [];
         for (const s of steps) {
@@ -1415,7 +1447,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
         const context = stepContext(parent, t, earlier);
         const probe: ChatMessage[] = [{ role: "user", content: `${t.title}\n\n${t.description}\n\n${context}${referenceContext(d, t, parent)}` }];
         if (!(await startGoalRun(d, parent, agent, probe, `${AGENTS[agent].name} works step ${t.identifier}`, steps, report))) continue;
-        await work(d, t, agent, report, { context, knowledgeParent: parent, holdForMerge: parent.identifier, goal: { id: parent.id, identifier: parent.identifier, stepCount: steps.length }, ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
+        await work(d, t, agent, report, { context, knowledgeParent: parent, holdForMerge: parent.identifier, goal: { id: parent.id, identifier: parent.identifier, stepCount: steps.length }, ...(isVisualGoal(parent) ? { visualGoal: parent } : {}), ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
       } else await work(d, t, agent, report, { ...(knowledgeParent ? { knowledgeParent } : {}), ...(member ? { member } : {}), ...(recovery ? { recovery } : {}) });
     } catch (e) {
       report.errors.push(`${t.identifier}: ${(e as Error).message}`);
@@ -1436,6 +1468,7 @@ export async function tick(deps: Deps): Promise<TickReport> {
       // A goal is reviewed when no step is open or running: all finished, or some blocked.
       if (!children.every((c) => stepFinished(c) || c.stateType === "canceled")) continue;
       try {
+        if (isVisualGoal(cmd) && !await visualRepository(d,cmd)) { report.waiting.push(`${cmd.identifier}: verified visual scope unavailable`); continue; }
         const steps = orderedSteps(cmd, byId);
         const results = await childResults(d, steps);
         const input = `${cmd.title}\n\n${cmd.description}\n\n${results.join("\n\n")}${referenceContext(d, cmd)}`;
