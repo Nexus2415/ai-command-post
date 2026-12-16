@@ -277,22 +277,23 @@ async function perplexityAgent(f, key, id, convo, system) {
     input: convo.map((m) => ({ type: "message", role: m.role, content: String(m.content ?? "") })),
     instructions: system, max_output_tokens: MAX_OUTPUT_TOKENS, max_steps: 3, tools: [{ type: "web_search" }], store: false,
   });
-  // Anything but a finished (or cut-off) answer is a failed call, never an empty reply.
+  const total = j.usage?.cost?.total_cost;
+  const usage = {
+    input: j.usage?.input_tokens, output: j.usage?.output_tokens,
+    // Perplexity's own USD total includes its search calls; the caller counts the higher of it and our rates.
+    reportedUsd: j.usage?.cost?.currency === "USD" && Number.isFinite(total) && total >= 0 ? total : 0,
+  };
+  // Anything but a finished (or cut-off) answer is a failed call, never an empty reply. Its reported usage is still
+  // counted before the error is raised, so a failed call is charged like any other (Codex review of #228).
   if (j.error != null || (j.status !== "completed" && j.status !== "incomplete") || !Array.isArray(j.output)) {
-    throw new ModelError("The AI provider sent an invalid response.");
+    return { text: "", calls: [], ...usage, failed: "The AI provider sent an invalid response." };
   }
   let text = j.output.filter((o) => o?.type === "message").flatMap((o) => (Array.isArray(o.content) ? o.content : []))
     .filter((p) => p?.type === "output_text" && typeof p.text === "string").map((p) => p.text).join("");
   const cites = j.output.filter((o) => o?.type === "search_results").flatMap((o) => (Array.isArray(o.results) ? o.results : []))
     .map((r) => r?.url).filter((c) => typeof c === "string" && /^https?:\/\//.test(c));
   if (cites.length) text += `\n\nSources:\n${[...new Set(cites)].slice(0, 10).map((c) => `- ${c}`).join("\n")}`;
-  const total = j.usage?.cost?.total_cost;
-  return {
-    text, calls: [],
-    input: j.usage?.input_tokens, output: j.usage?.output_tokens,
-    // Perplexity's own USD total includes its search calls; the caller counts the higher of it and our rates.
-    reportedUsd: j.usage?.cost?.currency === "USD" && Number.isFinite(total) && total >= 0 ? total : 0,
-  };
+  return { text, calls: [], ...usage };
 }
 
 // OpenAI-style chat completions, used by ChatGPT and OpenRouter.
@@ -369,6 +370,11 @@ export async function runChat(env, model, history, { f = fetch, tools = [], runT
     inputTokens += i; outputTokens += o;
     // The higher of a provider-reported cost (OpenRouter, Perplexity) and our own rates; OpenRouter adds its credit fee.
     cost += Math.max(r.reportedUsd ?? 0, costUsd(model, i, o, tier)) * fee;
+    if (r.failed) {
+      const e = new ModelError(r.failed);
+      e.usage = usage();
+      throw e;
+    }
     text = r.text;
     if (!r.calls.length || !allowCalls || !tools.length) break;
     if (now() - started > DEADLINE_MS) { note = "Stopped early to stay inside the time limit."; break; }

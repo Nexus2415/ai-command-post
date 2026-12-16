@@ -351,6 +351,18 @@ async function declinedHold(d: Deps, issue: Issue): Promise<string | null> {
   return holds.get(issue.id) ?? null;
 }
 
+async function holdDeclined(d: Deps, agent: AgentKey, issue: Issue, label: string): Promise<void> {
+  let holds = declinedHolds.get(d);
+  if (!holds) declinedHolds.set(d, (holds = new Map()));
+  holds.set(issue.id, holdText(label));
+  try {
+    await d.store.comment(issue.id, `${DECLINED_MARKER}\n\n${AGENTS[agent].name} gave no usable reply (${label}). The engine will not call a model on this issue again until the owner deletes this comment.`);
+  } catch (e) {
+    // The in-run hold still applies; the caller's permanent error closes or releases the work as usual.
+    console.log(`[declined] ${issue.identifier}: hold comment not saved (${e instanceof Error ? e.message : String(e)})`);
+  }
+}
+
 async function callModel(
   d: Deps,
   agent: AgentKey,
@@ -399,6 +411,10 @@ async function callModel(
   const r = await client.chat(messages, { maxOutputTokens: maxOut, ...(opts.cache === false ? { cache: false } : {}) });
   // ARN-172: settle against the provider's own usage report. A failed or lost call keeps its worst-case reservation.
   const settled = r.reportedUsage && reserved.id ? d.budget.settle(reserved.id, r.reportedUsage) : null;
+  // ARN-12 A07: a declined reply's hold is made durable before anything else can return. It is written even while
+  // Stop everything is on, because a hold only takes authority away: skipping it would let the next run, after the
+  // switch is cleared or a checkpoint failure, pay for the same refused call again (Codex review of #228).
+  if (r.declined) await holdDeclined(d, agent, issue, r.declined);
   if (paid && checkpoint && settled) {
     try { await checkpoint.save(d.budget.snapshot()); }
     catch { return { blocked: checkpoint.failure ?? "Paid execution held: settlement not confirmed" }; }
@@ -408,13 +424,7 @@ async function callModel(
   if (u) console.log(`[usage] ${issue.identifier}${member ? ` ${member.id}` : ""}: in ${u.totalInputTokens} (cache read ${u.cacheReadTokens ?? 0}, write ${u.cacheWriteTokens ?? 0}), out ${u.outputTokens}; estimated $${reserved.usd.toFixed(4)}, real $${settled?.reportedUsd?.toFixed(4) ?? "?"}`);
   // ARN-12 A07: a refusal, filtered reply or unexpected stop is settled above but never used as a reply. It fails like a
   // malformed response (a permanent provider error, never replayed). Only the fixed classification is shown.
-  if (r.declined) {
-    declinedHolds.get(d)?.set(issue.id, holdText(r.declined));
-    if (!await haltReason(d.halt)) {
-      await d.store.comment(issue.id, `${DECLINED_MARKER}\n\n${AGENTS[agent].name} gave no usable reply (${r.declined}). The engine will not call a model on this issue again until the owner deletes this comment.`);
-    }
-    throw new ProviderError(r.reportedUsage?.provider ?? agent, 200, `gave no usable reply (${r.declined})`);
-  }
+  if (r.declined) throw new ProviderError(r.reportedUsage?.provider ?? agent, 200, `gave no usable reply (${r.declined})`);
   if (meta) meta.truncated = r.truncated === true;
   return r.text;
 }

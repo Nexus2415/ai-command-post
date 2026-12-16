@@ -118,3 +118,46 @@ test("ARN-12 A07: an unrecognised stop value never reaches a task comment; only 
   assert.match(all, /gave no usable reply \(unexpected stop reason unknown\)/);
   assert.doesNotMatch(all, new RegExp(injected));
 });
+
+const refusingPlanner = (counter: { calls: number }): ModelClient => ({
+  async chat() {
+    counter.calls += 1;
+    return {
+      text: "", inputTokens: 8, outputTokens: 3, declined: "refusal",
+      reportedUsage: { provider: "openai", requestedModel: "gpt-5-mini", reportedModel: "gpt-5-mini", responseId: "r1", totalInputTokens: 8, outputTokens: 3, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null },
+    };
+  },
+});
+
+test("ARN-12 A07: the hold survives Stop everything turning on mid-call, and a settlement checkpoint failure", async () => {
+  const { COMMAND_MARKER, DECLINED_MARKER } = await import("../src/orchestrator.ts");
+  const { STOPPED } = await import("../src/stop-switch.ts");
+  const rates = { ...DEFAULT_RATES, chatgpt: { inputPerM: 1, outputPerM: 1, freeTier: false } };
+  for (const interruption of ["stop", "checkpoint"] as const) {
+    const store = new MemoryStore();
+    const cmd = store.add({ title: "[ChatGPT] Synthetic command", description: `**${COMMAND_MARKER}**\n\nPlan it.` });
+    const counter = { calls: 0 };
+    const first = deps(store, { chatgpt: refusingPlanner(counter) }, new Budget({ capUsd: 5, path: null, rates }));
+    if (interruption === "stop") first.halt = async () => (counter.calls ? STOPPED : null);
+    else {
+      let saves = 0;
+      first.ledgerCheckpoint = { failure: null, save: async () => { saves += 1; if (saves > 1) throw new Error("synthetic settlement write failure"); } } as any;
+    }
+    await tick(first);
+    assert.equal(counter.calls, 1);
+    // Next run: the switch is clear again and the ledger is fine, and nobody deleted anything.
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, new Budget({ capUsd: 5, path: null, rates })));
+    assert.equal(counter.calls, 1, `${interruption}: no second paid call`);
+    assert.equal((store.comments.get(cmd.id) ?? []).filter((c) => c.body.startsWith(DECLINED_MARKER)).length, 1);
+  }
+});
+
+test("ARN-12 A07: a failed workspace Agent response is still charged at Perplexity's reported cost", async () => {
+  const { runChat, ModelError } = await import("../api/_lib/workspace-models.js");
+  const f = (async () => Response.json({ object: "response", status: "failed", error: { code: "server_error", message: "x" }, model: "perplexity/sonar", output: [], usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150, cost: { currency: "USD", total_cost: 0.05 } } })) as unknown as typeof fetch;
+  const err: any = await runChat({ PERPLEXITY_API_KEY: "synthetic" }, "perplexity", [{ role: "user", content: "Q" }], { f }).catch((e: unknown) => e);
+  assert.ok(err instanceof ModelError, String(err));
+  assert.equal(err.usage.costUsd, 0.05);
+  assert.equal(err.usage.inputTokens, 100);
+  assert.equal(err.usage.outputTokens, 50);
+});
