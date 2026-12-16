@@ -157,7 +157,8 @@ test("ARN-12 A07: a failed workspace Agent response is still charged at Perplexi
   const f = (async () => Response.json({ object: "response", status: "failed", error: { code: "server_error", message: "x" }, model: "perplexity/sonar", output: [], usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150, cost: { currency: "USD", total_cost: 0.05 } } })) as unknown as typeof fetch;
   const err: any = await runChat({ PERPLEXITY_API_KEY: "synthetic" }, "perplexity", [{ role: "user", content: "Q" }], { f }).catch((e: unknown) => e);
   assert.ok(err instanceof ModelError, String(err));
-  assert.equal(err.usage.costUsd, 0.05);
-  assert.equal(err.usage.inputTokens, 100);
-  assert.equal(err.usage.outputTokens, 50);
+  const usage = (err as { usage: { costUsd: number; inputTokens: number; outputTokens: number } }).usage;
+  assert.equal(usage.costUsd, 0.05);
+  assert.equal(usage.inputTokens, 100);
+  assert.equal(usage.outputTokens, 50);
 });
