@@ -348,21 +348,37 @@ async function declinedHold(d: Deps, issue: Issue): Promise<string | null> {
   if (!holds) declinedHolds.set(d, (holds = new Map()));
   if (!holds.has(issue.id)) {
     const marked = (await d.store.getComments(issue.id)).find((c) => c.body.startsWith(DECLINED_MARKER));
-    holds.set(issue.id, marked ? holdText(/\(([a-z_ ]{1,60})\)/.exec(marked.body)?.[1] ?? "unknown") : null);
+    // A declined call whose hold comment was never confirmed is held by its ledger entry instead. The engine writes
+    // the comment now, and only once it is saved marks the entry confirmed, so the owner can still lift the hold by
+    // deleting the comment.
+    const pending = marked ? [] : d.budget.unconfirmedDeclined(issue.identifier);
+    const label = marked ? /\(([a-z_ ]{1,60})\)/.exec(marked.body)?.[1] ?? "unknown" : pending[0]?.declined ?? null;
+    if (pending.length && await writeHoldComment(d, pending[0]!.agent, issue, label!)) {
+      for (const e of pending) if (e.id) d.budget.markDeclined(e.id, e.declined!, true);
+    }
+    holds.set(issue.id, label ? holdText(label) : null);
   }
   return holds.get(issue.id) ?? null;
 }
 
-async function holdDeclined(d: Deps, agent: AgentKey, issue: Issue, label: string): Promise<void> {
+async function writeHoldComment(d: Deps, agent: AgentKey, issue: Issue, label: string): Promise<boolean> {
+  try {
+    await d.store.comment(issue.id, `${DECLINED_MARKER}\n\n${AGENTS[agent].name} gave no usable reply (${label}). The engine will not call a model on this issue again until the owner deletes this comment.`);
+    return true;
+  } catch (e) {
+    console.log(`[declined] ${issue.identifier}: hold comment not saved (${e instanceof Error ? e.message : String(e)}); the ledger entry holds the issue`);
+    return false;
+  }
+}
+
+async function holdDeclined(d: Deps, agent: AgentKey, issue: Issue, label: string, reservationId: string | undefined): Promise<void> {
   let holds = declinedHolds.get(d);
   if (!holds) declinedHolds.set(d, (holds = new Map()));
   holds.set(issue.id, holdText(label));
-  try {
-    await d.store.comment(issue.id, `${DECLINED_MARKER}\n\n${AGENTS[agent].name} gave no usable reply (${label}). The engine will not call a model on this issue again until the owner deletes this comment.`);
-  } catch (e) {
-    // The in-run hold still applies; the caller's permanent error closes or releases the work as usual.
-    console.log(`[declined] ${issue.identifier}: hold comment not saved (${e instanceof Error ? e.message : String(e)})`);
-  }
+  // Two durable records: the hold comment, and the call's own ledger entry (checkpointed with the settlement), which
+  // holds the issue in later runs if the comment could not be saved (Codex review of #228).
+  const saved = await writeHoldComment(d, agent, issue, label);
+  if (reservationId) d.budget.markDeclined(reservationId, label, saved);
 }
 
 async function callModel(
@@ -416,8 +432,8 @@ async function callModel(
   // ARN-12 A07: a declined reply's hold is made durable before anything else can return. It is written even while
   // Stop everything is on, because a hold only takes authority away: skipping it would let the next run, after the
   // switch is cleared or a checkpoint failure, pay for the same refused call again (Codex review of #228).
-  if (r.declined) await holdDeclined(d, agent, issue, r.declined);
-  if (paid && checkpoint && settled) {
+  if (r.declined) await holdDeclined(d, agent, issue, r.declined, reserved.id);
+  if (paid && checkpoint && (settled || r.declined)) {
     try { await checkpoint.save(d.budget.snapshot()); }
     catch { return { blocked: checkpoint.failure ?? "Paid execution held: settlement not confirmed" }; }
   }

@@ -161,3 +161,46 @@ test("ARN-12 A07: a failed workspace Agent response is still charged at Perplexi
   assert.equal(err.usage.inputTokens, 100);
   assert.equal(err.usage.outputTokens, 50);
 });
+
+test("ARN-12 A07: if the hold comment can't be saved, the call's ledger entry holds the issue in later runs until the comment is written", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { COMMAND_MARKER, DECLINED_MARKER } = await import("../src/orchestrator.ts");
+  const dir = mkdtempSync(join(tmpdir(), "acp-hold-"));
+  try {
+    const ledger = join(dir, "ledger.json");
+    const rates = { ...DEFAULT_RATES, chatgpt: { inputPerM: 1, outputPerM: 1, freeTier: false } };
+    const store = new MemoryStore();
+    const cmd = store.add({ title: "[ChatGPT] Synthetic command", description: `**${COMMAND_MARKER}**\n\nPlan it.` });
+    const realComment = store.comment.bind(store);
+    let failHold = true;
+    store.comment = async (id: string, body: string) => {
+      if (failHold && body.startsWith(DECLINED_MARKER)) throw new Error("synthetic Linear write failure");
+      return realComment(id, body);
+    };
+    const counter = { calls: 0 };
+    const { monthKey } = await import("../src/budget.ts");
+    // A brand-new ledger file needs the owner's reset for this month; later runs read the file it leaves.
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, new Budget({ capUsd: 5, path: ledger, rates, resetMonth: monthKey() })));
+    assert.equal(counter.calls, 1);
+    assert.equal((store.comments.get(cmd.id) ?? []).filter((c) => c.body.startsWith(DECLINED_MARKER)).length, 0, "the comment write failed");
+
+    // Next run, fresh engine reading the same ledger: no second paid call, and the hold comment is written now.
+    failHold = false;
+    const second = new Budget({ capUsd: 5, path: ledger, rates });
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, second));
+    assert.equal(counter.calls, 1, "no second paid call");
+    assert.equal((store.comments.get(cmd.id) ?? []).filter((c) => c.body.startsWith(DECLINED_MARKER)).length, 1);
+    assert.equal(second.unconfirmedDeclined(cmd.identifier).length, 0, "the entry is confirmed once the comment exists");
+
+    // The owner deletes the comment: calls resume (the confirmed ledger entry no longer holds).
+    store.comments.set(cmd.id, (store.comments.get(cmd.id) ?? []).filter((c) => !c.body.startsWith(DECLINED_MARKER)));
+    let resumed = 0;
+    const planner: ModelClient = { async chat() { resumed += 1; return { text: JSON.stringify({ summary: "s", tasks: [] }), inputTokens: 1, outputTokens: 1 }; } };
+    await tick(deps(store, { chatgpt: planner }, new Budget({ capUsd: 5, path: ledger, rates })));
+    assert.equal(resumed, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

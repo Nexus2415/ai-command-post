@@ -46,6 +46,12 @@ export interface LedgerEntry {
   reportedUsd?: number;
   /** The provider answered with a different model than the one priced, so its report can't lower the charge. */
   modelMismatch?: boolean;
+  /**
+   * ARN-12 A07: the provider answered but gave no usable reply (a fixed label such as "refusal"). With
+   * `holdConfirmed` unset, the issue's hold comment was never confirmed written, so this entry is the durable hold.
+   */
+  declined?: string;
+  holdConfirmed?: boolean;
 }
 
 /** The provider's own usage report for one call (src/providers.ts ReportedUsage). */
@@ -262,6 +268,21 @@ export class Budget {
    * Settle a reservation against the provider's usage report. Settles once; an unknown id or a second report changes
    * nothing. Never lowers a charge unless the owner turned settlement on and the report is for the priced model.
    */
+  /** ARN-12 A07: records on the call's own entry that it gave no usable reply, and whether its hold comment was saved. */
+  markDeclined(id: string, label: string, holdConfirmed: boolean): void {
+    const e = this.state.entries.find((x) => x.id === id);
+    if (!e) return;
+    e.declined = label;
+    if (holdConfirmed) e.holdConfirmed = true;
+    else delete e.holdConfirmed;
+    this.persist();
+  }
+
+  /** ARN-12 A07: this month's declined calls on an issue whose hold comment was never confirmed. */
+  unconfirmedDeclined(issue: string): LedgerEntry[] {
+    return this.state.entries.filter((e) => e.issue === issue && typeof e.declined === "string" && !e.holdConfirmed);
+  }
+
   settle(id: string, u: UsageReport): LedgerEntry | null {
     const e = this.state.entries.find((x) => x.id === id);
     if (!e || e.reportedUsd !== undefined) return null;
@@ -307,6 +328,10 @@ function mergeLedgers(a: LedgerState | null, b: LedgerState): LedgerState {
     const key = typeof e.id === "string" && e.id ? `id:${e.id}` : `${e.at}|${e.agent}|${e.issue}|${e.usd}`;
     const prev = seen.get(key);
     if (!prev || (prev.reportedUsd === undefined && e.reportedUsd !== undefined)) seen.set(key, e);
+    // A declined mark is never lost in a merge, and a confirmed hold comment stays confirmed (ARN-12 A07).
+    const kept = seen.get(key)!;
+    const declined = kept.declined ?? prev?.declined ?? e.declined;
+    if (declined !== undefined) seen.set(key, { ...kept, declined, ...(kept.holdConfirmed || prev?.holdConfirmed || e.holdConfirmed ? { holdConfirmed: true } : {}) });
   }
   return { month: a.month, entries: [...seen.values()].sort((x, y) => String(x.at).localeCompare(String(y.at))) };
 }
