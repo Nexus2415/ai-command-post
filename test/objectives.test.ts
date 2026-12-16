@@ -395,3 +395,61 @@ test("ARN-277: objective completion requires at least one current verified compl
     assert.equal(store.bodies(obj.id).filter(b => b.startsWith(OBJECTIVE_RUN_MARKER)).length, 2);
   }
 });
+
+test("ARN-272: a lost goal state-write acknowledgement does not replay its closing review", async () => {
+  for (const committed of [false, true]) {
+    const store = new MemoryStore();
+    const goal = store.add({ title: "[Goal] synthetic floorplan", stateType: "started" });
+    const child = store.add({ title: "[Claude] floorplan", parentId: goal.id, stateType: "completed" });
+    await store.comment(child.id, signComment(SECRET, "result", child.id, "## Result (Claude, done)\n\nSynthetic completion evidence."));
+    const setState = store.setState.bind(store);
+    let attempted = 0;
+    store.setState = async (id, team, type) => {
+      if (id === goal.id && type === "completed") {
+        attempted++;
+        if (committed) await setState(id, team, type);
+        throw new Error("synthetic lost status write acknowledgement");
+      }
+      await setState(id, team, type);
+    };
+    const seen: ChatMessage[][] = [];
+    const env = { ACP_PROVENANCE_SECRET: SECRET };
+    const first = await tick(deps(store, { claude: scripted([JSON.stringify({status:"done",summary:"Synthetic floorplan complete."})], seen) }, env));
+    assert.equal(attempted, 1);
+    assert.equal(seen.length, 1);
+    assert.ok(first.errors.some(e => e.includes("synthetic lost status write acknowledgement")));
+    assert.equal(store.state(goal.id), committed ? "completed" : "started");
+    const receiptCount = () => store.bodies(goal.id).filter(b => b.startsWith(RECONCILED_MARKER)).length;
+    assert.equal(receiptCount(), 1);
+    for (let i = 0; i < 2; i++) {
+      const fresh = await tick(deps(store, { claude: scripted([], seen) }, env));
+      assert.equal(seen.length, 1, "no new model call");
+      assert.equal(attempted, 1, "no blind status rewrite");
+      assert.equal(receiptCount(), 1, "no duplicate receipt");
+      assert.equal(store.state(goal.id), committed ? "completed" : "started");
+      if (!committed) assert.ok(fresh.waiting.some(w => w.includes(goal.identifier) && w.includes("goal completion state unconfirmed or reopened")));
+    }
+    if (committed) {
+      // The same signed receipt must not override an intentional owner reopening.
+      await setState(goal.id, "T", "started");
+      const reopened = await tick(deps(store, { claude: scripted([], seen) }, env));
+      assert.equal(store.state(goal.id), "started");
+      assert.equal(seen.length, 1);
+      assert.equal(attempted, 1);
+      assert.ok(reopened.waiting.some(w => w.includes("goal completion state unconfirmed or reopened")));
+    }
+  }
+});
+
+test("ARN-272: unsigned matching goal receipt remains held without a new review or closure", async () => {
+  const store = new MemoryStore();
+  const goal = store.add({ title: "[Goal] synthetic floorplan", stateType: "started" });
+  const {report} = await completedEvidence(store, goal, "Synthetic result.", SECRET);
+  const comments = store.comments.get(goal.id)!;
+  comments[0]!.body = report;
+  const seen: ChatMessage[][] = [];
+  const held = await tick(deps(store, {claude:scripted([],seen)}, {ACP_PROVENANCE_SECRET:SECRET}));
+  assert.equal(seen.length,0);
+  assert.equal(store.state(goal.id),"started");
+  assert.ok(held.waiting.some(w => w.includes("goal completion evidence untrusted")));
+});
