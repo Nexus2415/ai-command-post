@@ -1215,6 +1215,12 @@ async function reconcile(d: Deps, cmd: Issue, lead: AgentKey, children: Issue[],
     report.waiting.push(`${cmd.identifier}: lead cannot reconcile (${out.blocked})`);
     return;
   }
+  // Stop may have changed during reconciliation; preserve accounting but hold outcome writes.
+  const stop = await haltReason(d.halt);
+  if (stop) {
+    report.waiting.push(`${cmd.identifier}: ${stop}`);
+    return;
+  }
   await d.store.comment(cmd.id, `${RECONCILED_MARKER} (${AGENTS[lead].name})\n<!-- acp-evidence: ${digest} -->\n\n${out}`);
   await close();
 }
