@@ -1008,3 +1008,40 @@ test("ARN-274: a fresh objective tick cannot spend an unresolved prior reservati
   }
   t.diagnostic(`observed provider dispatches=${dispatches}, durable reservations=${(remote as LedgerState).entries.length}, unreported=${fresh().budget.summary().unreportedCalls}`);
 });
+
+test("ARN-279: command reconciliation holds outcome writes when Stop changes during the model call", async () => {
+  const { STOPPED, UNREADABLE } = await import("../src/stop-switch.ts");
+  for (const failure of ["stopped", "unreadable"] as const) {
+    for (const anyDone of [true, false]) {
+      const store = new MemoryStore();
+      const cmd = store.add({ title: "[ChatGPT] Synthetic command", description: `**${COMMAND_MARKER}**`, stateType: "started" });
+      if (anyDone) addDone(store, { title: "[ChatGPT] Synthetic step", parentId: cmd.id });
+      else store.add({ title: "[ChatGPT] Blocked synthetic step", parentId: cmd.id, stateType: "canceled" });
+      let interrupted = false;
+      let calls = 0;
+      const d = deps(store, { chatgpt: { async chat() {
+        calls++;
+        interrupted = true;
+        return { text: "Synthetic summary.", inputTokens: 100, outputTokens: 50 };
+      } } });
+      d.halt = async () => {
+        if (!interrupted) return null;
+        if (failure === "unreadable") throw new Error("synthetic stop read failure");
+        return STOPPED;
+      };
+      const held = await tick(d);
+      const summaries = () => (store.comments.get(cmd.id) ?? []).filter(c => isSummary(c.body));
+      assert.equal(calls, 1);
+      assert.equal(cmd.stateType, "started");
+      assert.equal(summaries().length, 0);
+      assert.ok(held.waiting.includes(`${cmd.identifier}: ${failure === "stopped" ? STOPPED : UNREADABLE}`));
+      assert.ok(!held.reconciled.includes(cmd.identifier));
+      const seen: ChatMessage[][] = [];
+      const fresh = await tick(deps(store, { chatgpt: scripted(["Synthetic summary."], seen) }));
+      assert.equal(seen.length, 1);
+      assert.equal(cmd.stateType, anyDone ? "completed" : "canceled");
+      assert.equal(summaries().length, 1);
+      assert.ok(fresh.reconciled.includes(cmd.identifier));
+    }
+  }
+});
