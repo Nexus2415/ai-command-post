@@ -480,18 +480,18 @@ async function plan(d: Deps, cmd: Issue, lead: AgentKey, report: TickReport): Pr
     report.waiting.push(`${cmd.identifier}: lead ${AGENTS[lead].name} cannot plan (${out.blocked})`);
     return;
   }
+  // Stop everything pressed while the lead was thinking: hold all response-driven writes.
+  const stop = await haltReason(d.halt);
+  if (stop) {
+    report.waiting.push(`${cmd.identifier}: ${stop}`);
+    return;
+  }
   const parsed = extractJson(out);
   const valid = validTasks(d, lead, parsed, limit);
   if (!valid.length) {
     const cut = meta.truncated ? ` The reply was cut off at the ${PLAN_TOKENS}-token limit.` : "";
     await d.store.comment(cmd.id, `**${AGENTS[lead].name} could not produce a usable plan.**${cut} Raw reply:\n\n${out.slice(0, 3000)}`);
     report.errors.push(`${cmd.identifier}: unusable plan${meta.truncated ? " (reply cut off at the output limit)" : ""}`);
-    return;
-  }
-  // Stop everything pressed while the lead was thinking: nothing is created.
-  const stop = await haltReason(d.halt);
-  if (stop) {
-    report.waiting.push(`${cmd.identifier}: ${stop}`);
     return;
   }
   const created = await createTasks(d, cmd, lead, valid, goal ? "Step" : "Sub-task");

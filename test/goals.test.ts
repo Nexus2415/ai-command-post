@@ -6,7 +6,7 @@ import { Budget, DEFAULT_RATES } from "../src/budget.ts";
 import { GOAL_CEILINGS, loadConfig, type AgentKey } from "../src/config.ts";
 import { isGoal, RUN_MARKER, PAUSED_MARKER, runsUsed } from "../src/goals.ts";
 import type { Issue, StateType, TaskStore } from "../src/linear.ts";
-import { RECONCILED_MARKER, RESULT_MARKER, tick, type Deps } from "../src/orchestrator.ts";
+import { COMMAND_MARKER, RECONCILED_MARKER, RESULT_MARKER, tick, type Deps } from "../src/orchestrator.ts";
 import type { ChatMessage, ModelClient } from "../src/providers.ts";
 import { STOPPED, UNREADABLE } from "../src/stop-switch.ts";
 
@@ -499,6 +499,47 @@ test("ARN-278: goal review cannot apply any outcome after Stop changes during th
       assert.equal(store.bodies(goal.id).filter(b => b.startsWith(RECONCILED_MARKER)).length, 1);
       assert.equal(runsUsed(await store.getComments(goal.id)), 2);
       assert.ok(fresh.reconciled.includes(goal.identifier));
+    }
+  }
+});
+
+test("ARN-280: initial planning holds usable and unusable replies when Stop changes during the call", async () => {
+  for (const isGoalCase of [false, true]) {
+    for (const failure of ["stopped", "unreadable"] as const) {
+      for (const valid of [false, true]) {
+        const store = new MemoryStore();
+        const cmd = store.add(isGoalCase
+          ? { title: "[Goal] Synthetic plan" }
+          : { title: "[Claude] Synthetic command", description: `**${COMMAND_MARKER}**` });
+        let interrupted = false;
+        let calls = 0;
+        const d = deps(store, { claude: { async chat() {
+          calls++;
+          interrupted = true;
+          return { text: valid ? planReply(1, "claude") : "not JSON", inputTokens: 100, outputTokens: 50 };
+        } } });
+        d.halt = async () => {
+          if (!interrupted) return null;
+          if (failure === "unreadable") throw new Error("synthetic stop read failure");
+          return STOPPED;
+        };
+        const held = await tick(d);
+        assert.equal(calls, 1);
+        assert.equal(store.state(cmd.id), "unstarted");
+        assert.equal(store.kids(cmd.id).length, 0);
+        assert.ok(!store.bodies(cmd.id).some(b => b.includes("could not produce a usable plan") || b.includes("**Plan from")));
+        assert.ok(held.waiting.includes(`${cmd.identifier}: ${failure === "stopped" ? STOPPED : UNREADABLE}`));
+        assert.deepEqual(held.planned, []);
+        assert.ok(!held.errors.some(e => e.includes("unusable plan")));
+        if (isGoalCase) assert.equal(runsUsed(await store.getComments(cmd.id)), 1);
+        const seen: ChatMessage[][] = [];
+        const fresh = await tick(deps(store, { claude: scripted([planReply(1, "claude")], seen) }));
+        assert.equal(seen.length, 1);
+        assert.equal(store.state(cmd.id), "started");
+        assert.equal(store.kids(cmd.id).length, 1);
+        assert.equal(fresh.planned.length, 1);
+        if (isGoalCase) assert.equal(runsUsed(await store.getComments(cmd.id)), 2);
+      }
     }
   }
 });
