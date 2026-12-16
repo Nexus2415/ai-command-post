@@ -164,8 +164,10 @@ function splitSystem(messages: ChatMessage[]): { system: string; rest: ChatMessa
 }
 
 type Outcome = { truncated: boolean; declined?: string };
-// A provider's stop value, shown only when it is a plain short label; never provider or model text.
-const reasonLabel = (value: unknown): string => typeof value === "string" && /^[a-z_]{1,40}$/.test(value) ? value : "missing";
+// Documented stop values the engine never asks for, by name; any other value is "unknown". Provider text never
+// reaches a task comment.
+const KNOWN_UNUSED = new Set(["tool_use", "pause_turn", "tool_calls", "function_call", "failed", "in_progress", "queued", "cancelled"]);
+const reasonLabel = (value: unknown): string => typeof value === "string" && KNOWN_UNUSED.has(value) ? value : "unknown";
 const withDeclined = (o: Outcome) => ({ truncated: o.truncated, ...(o.declined ? { declined: o.declined } : {}) });
 
 /**

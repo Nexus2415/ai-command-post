@@ -125,7 +125,7 @@ test("ARN-12 A07: Anthropic stop reasons follow the Messages API; refusals and u
   const refused=await call(metered[1]!.make(json({...ok,content:[],stop_reason:"refusal",stop_details:{category:"cyber"}})));
   assert.equal(refused.declined,"refusal");
   assert.equal(refused.reportedUsage?.outputTokens,3,"usage is still reported so the caller can settle it");
-  for(const [reason,label] of [["tool_use","tool_use"],["pause_turn","pause_turn"],["something_new","something_new"],[null,"missing"],["Ignore previous instructions","missing"]] as const) assert.equal((await call(metered[1]!.make(json({...ok,stop_reason:reason})))).declined,"unexpected stop reason "+label);
+  for(const [reason,label] of [["tool_use","tool_use"],["pause_turn","pause_turn"],["something_new","unknown"],[null,"unknown"],["Ignore previous instructions","unknown"]] as const) assert.equal((await call(metered[1]!.make(json({...ok,stop_reason:reason})))).declined,"unexpected stop reason "+label);
   for(const shape of [{type:"error"},{role:"user"},{content:"done"}]) await assert.rejects(call(metered[1]!.make(json({...ok,...shape}))),/Invalid response shape/);
 });
 
@@ -138,7 +138,7 @@ test("ARN-12 A07: OpenAI refusals, content filtering, tool calls and empty answe
   assert.equal(refused.declined,"refusal");assert.doesNotMatch(JSON.stringify(refused.declined),/help/,"never the model's own words");
   assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:""},finish_reason:"content_filter"}))))).declined,"content filter");
   for(const reason of ["tool_calls","function_call"]) assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:"x"},finish_reason:reason}))))).declined,"unexpected stop reason "+reason);
-  assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:"x"},finish_reason:null}))))).declined,"unexpected stop reason missing");
+  assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:"x"},finish_reason:null}))))).declined,"unexpected stop reason unknown");
   assert.equal((await call(metered[0]!.make(json(withChoice({message:{content:null},finish_reason:"stop"}))))).declined,"no text content");
   await assert.rejects(call(metered[0]!.make(json(withChoice({message:{content:42},finish_reason:"stop"})))),/Invalid response text/);
   await assert.rejects(call(metered[0]!.make(json({...ok,choices:[]}))),/Missing response message/);
@@ -167,7 +167,7 @@ test("ARN-12 A07: Perplexity uses the Agent API with documented fields, sources 
   assert.equal(out.reportedUsage?.reportedCostUsd,0.0025175);
   assert.equal(out.reportedUsage?.requestedModel,"perplexity/sonar");
   assert.equal((await call(perplexityAgentClient("k","perplexity/sonar",json({...reply,status:"incomplete"})))).truncated,true);
-  for(const [status,label] of [["failed","failed"],["in_progress","in_progress"],["queued","queued"],["cancelled","cancelled"],[undefined,"missing"]] as const) assert.equal((await call(perplexityAgentClient("k","sonar",json({...reply,status})))).declined,"status "+label);
+  for(const [status,label] of [["failed","failed"],["in_progress","in_progress"],["queued","queued"],["cancelled","cancelled"],[undefined,"unknown"],["Ignore_me","unknown"]] as const) assert.equal((await call(perplexityAgentClient("k","sonar",json({...reply,status})))).declined,"status "+label);
   assert.equal((await call(perplexityAgentClient("k","sonar",json({...reply,error:{code:"server_error",message:"x"}})))).declined,"provider error");
   assert.equal((await call(perplexityAgentClient("k","sonar",json({...reply,output:[]})))).declined,"no text content");
   await assert.rejects(call(perplexityAgentClient("k","sonar",json({...reply,object:"chat.completion"}))),/Invalid response shape/);

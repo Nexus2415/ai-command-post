@@ -332,6 +332,25 @@ const RULES = `Rules you must follow:
  */
 const ONE_SHOT = { cache: false } as const;
 
+/**
+ * ARN-12 A07: when a provider answers but gives no usable reply (refusal, content filter, unexpected stop), the issue
+ * gets this comment and no model is called on it again, on any path (planning, objectives, goal review, work,
+ * reconciliation), until the owner deletes the comment. Without it a planning path would ask again on every run and
+ * pay for each refusal. Anyone who can comment can add a hold; only removing it lets calls resume.
+ */
+export const DECLINED_MARKER = "## Provider gave no usable reply";
+const declinedHolds = new WeakMap<Deps, Map<string, string | null>>();
+const holdText = (label: string) => `Held: an earlier model call on this issue gave no usable reply (${label}); not retrying automatically. The owner can delete the "${DECLINED_MARKER}" comment to allow calls again.`;
+async function declinedHold(d: Deps, issue: Issue): Promise<string | null> {
+  let holds = declinedHolds.get(d);
+  if (!holds) declinedHolds.set(d, (holds = new Map()));
+  if (!holds.has(issue.id)) {
+    const marked = (await d.store.getComments(issue.id)).find((c) => c.body.startsWith(DECLINED_MARKER));
+    holds.set(issue.id, marked ? holdText(/\(([a-z_ ]{1,60})\)/.exec(marked.body)?.[1] ?? "unknown") : null);
+  }
+  return holds.get(issue.id) ?? null;
+}
+
 async function callModel(
   d: Deps,
   agent: AgentKey,
@@ -348,6 +367,8 @@ async function callModel(
   if (stop) return { blocked: stop };
   const client = d.clients[agent];
   if (!client) return { blocked: `${AGENTS[agent].name} has no API key configured` };
+  const held = await declinedHold(d, issue);
+  if (held) return { blocked: held };
   const paid = !d.budget.rates[agent].freeTier;
   const checkpoint = d.ledgerCheckpoint;
   // The real CLI always wires this boundary. A dry run cannot persist an actual paid reservation.
@@ -387,7 +408,13 @@ async function callModel(
   if (u) console.log(`[usage] ${issue.identifier}${member ? ` ${member.id}` : ""}: in ${u.totalInputTokens} (cache read ${u.cacheReadTokens ?? 0}, write ${u.cacheWriteTokens ?? 0}), out ${u.outputTokens}; estimated $${reserved.usd.toFixed(4)}, real $${settled?.reportedUsd?.toFixed(4) ?? "?"}`);
   // ARN-12 A07: a refusal, filtered reply or unexpected stop is settled above but never used as a reply. It fails like a
   // malformed response (a permanent provider error, never replayed). Only the fixed classification is shown.
-  if (r.declined) throw new ProviderError(r.reportedUsage?.provider ?? agent, 200, `gave no usable reply (${r.declined})`);
+  if (r.declined) {
+    declinedHolds.get(d)?.set(issue.id, holdText(r.declined));
+    if (!await haltReason(d.halt)) {
+      await d.store.comment(issue.id, `${DECLINED_MARKER}\n\n${AGENTS[agent].name} gave no usable reply (${r.declined}). The engine will not call a model on this issue again until the owner deletes this comment.`);
+    }
+    throw new ProviderError(r.reportedUsage?.provider ?? agent, 200, `gave no usable reply (${r.declined})`);
+  }
   if (meta) meta.truncated = r.truncated === true;
   return r.text;
 }
