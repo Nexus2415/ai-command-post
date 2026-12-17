@@ -152,6 +152,9 @@ test("ARN-287: missed-run and stuck-run rules", () => {
   // Weekly on Monday (2026-11-23 was a Monday).
   const weekly = { ...daily, cadence: "weekly", weekday: 1 };
   assert.equal(new Date(lastDueSlot(weekly, new Date("2026-11-25T13:00:00Z"))!).toISOString(), "2026-11-23T12:00:00.000Z");
+  // A run earlier on the slot's UTC day ("Run now" in the morning) is that day's run, as the cron's claim treats it.
+  assert.equal(agentProblem({ ...daily, last_run_at: "2026-11-25T08:00:00Z", last_status: "Done. Cost $0.010." }, new Date("2026-11-25T14:00:00Z"), true), null);
+  assert.match(agentProblem({ ...daily, last_run_at: "2026-11-24T23:59:00Z", last_status: "Done. Cost $0.010." }, new Date("2026-11-25T14:00:00Z"), true)!, /didn't run/);
   // An agent added after its last due time hasn't missed anything.
   assert.equal(agentProblem({ ...daily, created_at: "2026-11-25T12:30:00Z" }, new Date("2026-11-25T14:00:00Z"), true), null);
   // A run that started and never recorded an end.
@@ -177,4 +180,32 @@ test("ARN-287: the database queries are read-only GETs filtered to waiting and r
   assert.equal(w.searchParams.get("expires_at"), "gt.2026-11-25T06:00:00.000Z");
   assert.equal(fl.searchParams.get("status"), "eq.failed");
   assert.equal(fl.searchParams.get("decided_at"), "gte.2026-11-18T06:00:00.000Z");
+});
+
+test("ARN-287: every listed item keeps its thread link, even with proposals in more than 30 threads", async () => {
+  const s = setup();
+  const { project } = await thread(s.call);
+  const ids: string[] = [];
+  for (let i = 0; i < 35; i++) {
+    const t = (await s.call("create_thread", { projectId: project.id, title: `T${i}`, model: "claude" })).body.thread;
+    await s.call("chat", { threadId: t.id, content: "Propose an issue" });
+    ids.push(t.id);
+  }
+  const r = (await s.call("inbox")).body;
+  assert.equal(r.count, 35);
+  assert.ok(r.items.every((i: any) => i.threadId && i.projectId === project.id && /^T\d+$/.test(i.thread)), "no item lost its link");
+  assert.deepEqual(new Set(r.items.map((i: any) => i.threadId)), new Set(ids));
+});
+
+test("ARN-287: thread titles are read in one GET for well-formed ids only", async () => {
+  const { createSupabaseStore } = await import("../api/_lib/workspace-store.js");
+  const seen: string[] = [];
+  const f = (async (url: any) => { seen.push(String(url)); return json([]); }) as typeof fetch;
+  const db = createSupabaseStore(base, f);
+  const a = "11111111-1111-4111-8111-111111111111", b = "22222222-2222-4222-8222-222222222222";
+  await db.getThreadsByIds([a, "not-an-id),title.eq.x", b]);
+  assert.equal(seen.length, 1);
+  const u = new URL(seen[0]!);
+  assert.equal(u.searchParams.get("id"), `in.(${a},${b})`);
+  assert.equal(u.searchParams.get("select"), "id,project_id,title");
 });

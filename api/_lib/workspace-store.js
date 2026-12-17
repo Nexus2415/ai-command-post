@@ -72,6 +72,13 @@ export function createSupabaseStore(env, f = fetch) {
       const t = (await call("GET", `ws_threads?select=*&id=eq.${id}`))[0];
       return t ? thread(t) : null;
     },
+    // ARN-287 inbox: titles for many threads in one read. Only well-formed ids are asked for.
+    getThreadsByIds: async (ids) => {
+      const ok = ids.filter(isId);
+      if (!ok.length) return [];
+      return (await call("GET", `ws_threads?select=id,project_id,title&id=in.(${ok.join(",")})&limit=${ok.length}`))
+        .map((t) => ({ id: t.id, project_id: t.project_id, title: t.title }));
+    },
     createThread: async (projectId, title, model) =>
       thread(one(await call("POST", `ws_threads?select=*`, { project_id: projectId, title, model }))),
     // Mark a thread private (hidden from every other thread's AI) or shared again. Needs the `private` column.
@@ -185,6 +192,7 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
     },
     listThreads: async (projectId) => threads.filter((t) => t.project_id === projectId).sort(byNewest("updated_at")),
     getThread: async (id) => threads.find((t) => t.id === id) ?? null,
+    getThreadsByIds: async (ids) => threads.filter((t) => ids.includes(t.id)).map((t) => ({ id: t.id, project_id: t.project_id, title: t.title })),
     createThread: async (projectId, title, model) => {
       const at = now();
       const t = { id: randomUUID(), project_id: projectId, title, model, created_at: at, updated_at: at, private: false };

@@ -44,7 +44,8 @@ export function agentProblem(agent, now, timer) {
   const slot = lastDueSlot(agent, now);
   const created = ms(agent.created_at);
   if (slot === null || !(created < slot)) return null; // Added after its last due time: nothing missed yet.
-  if (Number.isFinite(ran) && ran >= slot) return null;
+  // Any run on the slot's UTC day counts, as the cron's own claim does: "Run now" in the morning is today's run.
+  if (Number.isFinite(ran) && ran >= slot - CRON_HOUR_UTC * 60 * 60 * 1000) return null;
   return `It was due ${new Date(slot).toISOString().slice(0, 16).replace("T", " ")} UTC and didn't run.`;
 }
 

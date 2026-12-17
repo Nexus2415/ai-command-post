@@ -499,13 +499,13 @@ const ACTIONS = Object.freeze({
     const view = (rows) => rows?.map((r) => ({ ...describeAction(r, now), threadId: r.thread_id })) ?? null;
     const waiting = view(waitingRows)?.filter((a) => a.status === "proposed") ?? null;
     const failed = view(failedRows);
+    // Every thread an item points to, in one read (at most 50 + 20 + the agents), so no item loses its link.
     const ids = [...new Set([...(waiting ?? []), ...(failed ?? [])].map((a) => a.threadId).concat((agents ?? []).map((a) => a.thread_id))
-      .filter(isId))].slice(0, 30);
+      .filter(isId))];
     const titles = new Map();
-    await Promise.all(ids.map(async (id) => {
-      const t = await read(store.getThread(id));
-      if (t?.title) titles.set(id, { title: t.title, projectId: t.project_id ?? null });
-    }));
+    for (const t of (ids.length ? await read(store.getThreadsByIds(ids)) : []) ?? []) {
+      if (t?.title) titles.set(t.id, { title: t.title, projectId: t.project_id ?? null });
+    }
     const stopped = control ? control.stopped !== false : null;
     return buildInbox({ waiting, failed, agents, stopped, timer: cronReady(env), titles, now });
   },
