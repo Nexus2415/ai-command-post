@@ -7,6 +7,7 @@ Owner: Darius. Built 2026-10-07 in a Claude session that couldn't reach GitHub o
 - **The engine is on, with live writes and a $50 monthly cap** (Engine run 2026-12-01 04:53 UTC logged `ACTIVE · live writes · cap $50 · claims signed, atomic · stop switch connected`). Agents work as a squadron with per-agent caps (`src/roster.ts`); engine pull requests are always drafts and only the owner merges.
 - **Refused in code:** Gemini (suspended by the owner, ARN-115) and Eve dispatch. The code defaults stay safe (`ACP_ACTIVE` off, dry run, $0 cap, PRs off); the live values are repo settings the owner chose.
 - **Owner-only steps** are in `docs/OWNER-CHECKLIST.md`. The October notes below are a historical record, not instructions.
+- **What changed recently, and who did it:** `docs/agent-coordination/AGENT-CHANGELOG.md`, newest first. Every agent (Claude, ChatGPT/Codex, Perplexity) reads it before starting work and adds an entry when a PR it owns opens, merges or closes.
 
 ## Owner decisions already made
 
