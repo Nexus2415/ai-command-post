@@ -100,3 +100,47 @@ test("owner download refuses a file whose name, type, first bytes or ending don'
     assert.equal((await ownerDocumentDownload(req(), env, scope, async () => ({ ...good, data }), now)).status, 503);
   }
 });
+
+test("owner download checks the whole zip, not only its directory (Codex review of #235)", async () => {
+  const { renderXlsx } = await import("../src/document-xlsx.ts");
+  const { createHash } = await import("node:crypto");
+  const xlsx = renderXlsx({ filename: "costs.xlsx", sheets: [{ name: "Costs", rows: [["Item", "USD"]] }] });
+  const pptxMime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+  const row = (filename: string, mime: string, data: Buffer) => ({
+    ok: true, receipt: { ...scope, taskId: id(4), filename, mime, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") }, data: data.toString("base64"),
+  });
+  const eocd = (b: Buffer) => b.lastIndexOf(Buffer.from("504b0506", "hex"));
+  const centralEntries = (b: Buffer) => {
+    const out: { at: number; name: string }[] = [];
+    for (let o = b.readUInt32LE(eocd(b) + 16), i = 0; i < b.readUInt16LE(eocd(b) + 10); i++) {
+      const n = b.readUInt16LE(o + 28);
+      out.push({ at: o, name: b.subarray(o + 46, o + 46 + n).toString("latin1") });
+      o += 46 + n + b.readUInt16LE(o + 30) + b.readUInt16LE(o + 32);
+    }
+    return out;
+  };
+  // Same length rename in the central directory only: the archive still holds a workbook, not a presentation.
+  const renamed = Buffer.from(xlsx.data);
+  const wb = centralEntries(renamed).find((e) => e.name === "xl/workbook.xml")!;
+  const fake = Buffer.from("ppt/presentation.xml".slice(0, "xl/workbook.xml".length));
+  fake.copy(renamed, wb.at + 46);
+  // A central entry pointing past the end of the file.
+  const outOfRange = Buffer.from(xlsx.data);
+  outOfRange.writeUInt32LE(0x7fffffff, centralEntries(outOfRange)[1]!.at + 42);
+  // A flipped byte inside a part: sizes and offsets are fine, the CRC is not.
+  const flipped = Buffer.from(xlsx.data);
+  flipped[200] = flipped[200]! ^ 0xff;
+  // The workbook relabelled as a presentation in both headers: the main part is missing from [Content_Types].xml.
+  const both = Buffer.from(xlsx.data.toString("latin1").split("xl/workbook.xml").join("ppt/presentati"), "latin1");
+  const cases: [string, ReturnType<typeof row>][] = [
+    ["central directory renamed", row("costs.xlsx", xlsx.mime, renamed)],
+    ["local header offset past the file", row("costs.xlsx", xlsx.mime, outOfRange)],
+    ["part bytes don't match their CRC", row("costs.xlsx", xlsx.mime, flipped)],
+    ["workbook relabelled in both headers, served as PowerPoint", row("costs.pptx", pptxMime, both)],
+  ];
+  for (const [what, r] of cases) {
+    const out = await ownerDocumentDownload(req(), env, scope, async () => r, now);
+    assert.equal(out.status, 503, what);
+    assert.equal(Buffer.isBuffer(out.body), false, what);
+  }
+});
