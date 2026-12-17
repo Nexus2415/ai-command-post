@@ -15,13 +15,26 @@
 // or two open tabs can't run it twice. A failed run is recorded and never retried on its own.
 //
 // Only the safest useful actions exist: create an issue, or comment on an issue, on the Arnexyia Launch Operations
-// Linear board. Both are visible, reversible by hand, free, and stay inside the team's own tools. Nothing here can
-// merge, deploy, delete, buy, email anyone or change a setting.
+// Linear board. Both are visible, reversible by hand, free, and stay inside the team's own tools. ARN-285 adds an
+// email draft, which approval never sends: the owner gets the exact approved text as a mail link and sends it himself.
+// Nothing here can merge, deploy, delete, buy, send an email or change a setting.
 import { createHash } from "node:crypto";
 import { TEAM_ID, PROJECT_ID, safeLinearUrl } from "./console-state.js";
 import { harmCheck, textOf } from "./workspace-rules.js";
 
 export const ACTION_TTL_MS = 24 * 60 * 60 * 1000;
+// ws_actions.payload is limited to 12,000 bytes as Postgres prints jsonb (UTF-8, ", " and ": " between fields).
+// Character limits alone can't keep a proposal under it (one Chinese character is 3 bytes), so the size is checked
+// in bytes too, with the reason given to the model instead of a misleading "not set up" error.
+export const PAYLOAD_MAX_BYTES = 12_000;
+export function payloadBytes(payload) {
+  const keys = (function count(v) {
+    if (Array.isArray(v)) return v.reduce((n, x) => n + count(x), Math.max(v.length - 1, 0));
+    if (v && typeof v === "object") return Object.values(v).reduce((n, x) => n + 2 + count(x), 0);
+    return 0;
+  })(payload);
+  return Buffer.byteLength(JSON.stringify(payload), "utf8") + keys;
+}
 export const MAX_PENDING_PER_THREAD = 5;
 export const MAX_PROPOSALS_PER_REPLY = 3;
 export const ACTION_MARK = "[Approval gate]";
@@ -52,6 +65,15 @@ const field = (args, key, max, { optional = false } = {}) => {
 };
 const footer = (by) => `\n\n— ${NAMES[by] ?? "AI"} (proposed in the AI Command Post workspace, approved by the owner)`;
 const ISSUE_KEY = /^[A-Z][A-Z0-9]{1,9}-\d{1,6}$/;
+// One plain address: no display name, no list, nothing that could add a header or a second recipient.
+// No % in the address: a mail link would read it as an escape and could become a different recipient (RFC 6068 §2).
+const EMAIL = /^[A-Za-z0-9._+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$/;
+const oneLine = (v, key) => {
+  if (/[\r\n]/.test(v)) throw new ActionError(`"${key}" must be one line.`);
+  return v;
+};
+// The exact approved draft as a mail link the owner opens in his own mail app. Built from the payload only.
+const mailLink = (p) => `mailto:${p.to.split("@").map(encodeURIComponent).join("@")}?subject=${encodeURIComponent(p.subject)}&body=${encodeURIComponent(p.body)}`;
 
 async function linear(env, f, query, variables) {
   let res;
@@ -127,6 +149,34 @@ export const ACTION_KINDS = Object.freeze({
       return { text: `Commented on ${p.issue}`, url: safeLinearUrl(issue.url) };
     },
   },
+  email_draft: {
+    tool: "propose_email_draft",
+    label: "Email draft (you send it yourself)",
+    // No Linear call and no mail service: approving only hands the owner the approved text.
+    needsLinear: false,
+    description: "PROPOSE an email DRAFT to one address. This does NOT send anything, now or after approval: the owner " +
+      "reviews the exact recipient and text on the workspace page, and approving only gives the owner the draft to send " +
+      "from their own mail app. Tell the owner it is a draft waiting for their review.",
+    parameters: {
+      type: "object", required: ["to", "subject", "body"],
+      properties: {
+        to: { type: "string", description: "One email address, e.g. name@example.com. No names, lists or extra recipients." },
+        subject: { type: "string", description: "Subject line, one line, up to 200 characters." },
+        body: { type: "string", description: "Plain-text body, up to 4,000 characters, written in the owner's voice." },
+      },
+    },
+    check(args, by) {
+      const to = oneLine(field(args, "to", 254), "to").toLowerCase();
+      if (!EMAIL.test(to)) throw new ActionError('"to" must be one plain email address, like name@example.com.');
+      return { to, subject: oneLine(field(args, "subject", 200), "subject"), body: field(args, "body", 4_000), by };
+    },
+    show: (p) => ({ where: `Email draft to ${p.to} (not sent: you send it yourself)`, text: `Subject: ${p.subject}\n\n${p.body}` }),
+    async run(_env, p) {
+      // The mail link holds the whole body, too long for the stored result URL (500 characters), so it is not
+      // stored: describeAction rebuilds it from the approved payload, which the fingerprint already checked.
+      return { text: `Approved draft to ${p.to}. Nothing was sent: open the link in your mail app, review it and send it yourself.`, url: null };
+    },
+  },
 });
 const BY_TOOL = Object.freeze(Object.fromEntries(Object.entries(ACTION_KINDS).map(([k, a]) => [a.tool, k])));
 export const isProposalTool = (name) => Object.hasOwn(BY_TOOL, String(name));
@@ -136,8 +186,8 @@ export const actionsReady = (env) => Boolean(env.LINEAR_API_KEY);
 
 // Proposal tools as the model sees them. `run` is never called for these: the chat route saves a proposal instead.
 export function proposalTools(env) {
-  if (!actionsReady(env)) return [];
-  return Object.values(ACTION_KINDS).map((a) => ({
+  // ARN-285: each action type is offered only when what it needs is set. The email draft needs no key at all.
+  return Object.values(ACTION_KINDS).filter((a) => a.needsLinear === false || actionsReady(env)).map((a) => ({
     name: a.tool, description: a.description, parameters: a.parameters,
     run: () => { throw new ActionError("Proposals are saved by the workspace, not run."); },
   }));
@@ -166,12 +216,21 @@ export function buildProposal(toolName, args, { threadId, model, now }) {
   const kind = BY_TOOL[toolName];
   if (!kind) throw new ActionError("Unknown action type.");
   const payload = ACTION_KINDS[kind].check(args && typeof args === "object" ? args : {}, model);
+  if (payloadBytes(payload) > PAYLOAD_MAX_BYTES) {
+    throw new ActionError(`It is too large to save (over ${PAYLOAD_MAX_BYTES.toLocaleString("en-US")} bytes; non-English characters take 2 to 4 bytes each). Shorten the text and propose it again.`);
+  }
   const why = contentProblem(payload);
   if (why) throw new ActionError(why);
   return {
     thread_id: threadId, kind, payload, fingerprint: actionFingerprint(kind, payload), status: "proposed",
     proposed_by: model, expires_at: new Date(now.getTime() + ACTION_TTL_MS).toISOString(),
   };
+}
+
+// An approved email draft's mail link, rebuilt from its payload (never stored). Anything else has none.
+function draftLink(row) {
+  if (row.kind !== "email_draft" || row.status !== "done") return null;
+  try { return mailLink(ACTION_KINDS.email_draft.check(row.payload, row.payload?.by)); } catch { return null; }
 }
 
 // What the owner sees for one saved action. `confirm` is the fingerprint Approve must send back.
@@ -184,7 +243,7 @@ export function describeAction(row, now) {
     id: row.id, kind: row.kind, label: a?.label ?? "Unknown action (can't be approved)",
     where: shown?.where ?? "", text: shown?.text ?? "", proposedBy: row.proposed_by,
     status: expired ? "expired" : row.status, createdAt: row.created_at, expiresAt: row.expires_at,
-    decidedAt: row.decided_at ?? null, result: row.result ?? null, resultUrl: row.result_url ?? null,
+    decidedAt: row.decided_at ?? null, result: row.result ?? null, resultUrl: row.result_url ?? draftLink(row),
     confirm: row.status === "proposed" && !expired ? row.fingerprint : null,
   };
 }
@@ -203,7 +262,7 @@ export function approvalProblem(row, confirm, env, now) {
   if (actionFingerprint(row.kind, again) !== row.fingerprint) return "This proposal is no longer valid. Ask the AI to propose it again.";
   const why = contentProblem(row.payload);
   if (why) return why;
-  if (!actionsReady(env)) return "The Linear key isn't set on the website, so this can't run.";
+  if (a.needsLinear !== false && !actionsReady(env)) return "The Linear key isn't set on the website, so this can't run.";
   return null;
 }
 
