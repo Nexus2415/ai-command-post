@@ -128,6 +128,8 @@ details.file pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;ov
 .acard pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 var(--mono);max-height:220px;overflow:auto;background:var(--panel-2);border-radius:6px;padding:8px}
 .acard .btn.reject{background:var(--panel);color:var(--bad);border-color:var(--bad)}
 .acard[data-status]:not([data-status="proposed"]){border-color:var(--line);opacity:.85}
+.inbox .acard[data-kind="stopped"],.inbox .acard[data-kind="failed_action"]{border-color:var(--bad)}
+.inbox .acard button.link{background:none;border:0;padding:0;color:var(--accent,inherit);text-decoration:underline;cursor:pointer;font:inherit;justify-self:start}
 .m .drew{margin-top:8px;padding-top:6px;border-top:1px dashed var(--line);font:500 11px var(--mono);color:var(--muted)}
 </style>
 <link rel="stylesheet" href="ops-theme.css">
@@ -223,6 +225,12 @@ details.file pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;ov
           <p class="note" id="projectFresh" role="status">Loading verified work records…</p>
           <ul id="projectWorkList" class="ax-list"></ul>
         </section>
+      </section>
+      <section class="approvals inbox" id="nPanel" aria-labelledby="nH" hidden>
+        <h3 id="nH" class="eyebrow">Needs you</h3>
+        <p class="note">Everything in every project that waits on you. Read-only: it changes nothing and sends nothing.</p>
+        <ul class="alist" id="nList"></ul>
+        <p class="note" id="nUnread" role="status" hidden></p>
       </section>
       <section class="approvals" id="aPanel" aria-labelledby="aH" hidden>
         <h3 id="aH" class="eyebrow">Waiting for your approval</h3>

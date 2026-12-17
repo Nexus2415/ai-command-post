@@ -432,7 +432,36 @@
     // A side-by-side answer (or a roundtable that stopped part way) can be taken through the remaining rounds.
     $("cDiscuss").hidden = !(lastState && lastState.answers >= 2 && !lastState.done);
     $("cDiscuss").textContent = lastState && lastState.critiques ? "Finish: write the agreed answer" : "Agree on one answer from these";
-    await Promise.all([loadThreads(), loadStatus(), loadActions()]);
+    await Promise.all([loadThreads(), loadStatus(), loadActions(), loadInbox()]);
+  }
+
+  // ARN-287: "Needs you", across every project, rebuilt by the server from saved rows on each request. Reading it
+  // changes nothing. A part the server couldn't read is named, so an empty list never hides a failure.
+  async function loadInbox() {
+    const panel = $("nPanel"), list = $("nList"), unread = $("nUnread");
+    let out;
+    try { out = await post("inbox", {}); } catch { panel.hidden = false; list.replaceChildren(); unread.hidden = false; unread.textContent = "Couldn't check what waits on you right now."; return; }
+    list.replaceChildren();
+    unread.hidden = !out.unreadable.length;
+    unread.textContent = out.unreadable.length ? "Couldn't read: " + out.unreadable.join(", ") + ". Check again before relying on this list." : "";
+    panel.hidden = !out.items.length && !out.unreadable.length;
+    $("nH").textContent = out.count ? "Needs you (" + out.count + ")" : "Needs you";
+    for (const i of out.items) {
+      const li = el("li", "acard"); li.dataset.kind = i.kind;
+      li.append(el("span", "what", i.title));
+      if (i.detail) li.append(el("span", "note", i.detail));
+      const bits = [i.due ? "Expires " + when(i.due) : "", i.at ? when(i.at) : ""].filter(Boolean);
+      if (bits.length) li.append(el("span", "note", bits.join(" · ")));
+      if (i.threadId && i.projectId) {
+        const go = el("button", "link", "Open " + (i.thread || "the thread")); go.type = "button";
+        go.addEventListener("click", guard(async () => {
+          if (projectId !== i.projectId) await openProject(i.projectId, null);
+          await openThread(i.threadId);
+        }));
+        li.append(go);
+      }
+      list.append(li);
+    }
   }
 
   // Approval gate: actions an AI proposed in this thread. Pending ones get Approve and Reject; the last few decided
@@ -1214,4 +1243,7 @@
     say("Your request is in the question box. Pick a thread or start a new one, then press send.", "warn");
   }
   guard(async () => { await loadStatus(); await loadProjects(); })();
+  loadInbox().catch(() => {});
+  // Kept current while the page is open and visible; never more than once a minute.
+  setInterval(() => { if (document.visibilityState === "visible") loadInbox().catch(() => {}); }, 60_000);
 })();
