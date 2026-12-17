@@ -131,10 +131,10 @@ test("tool rounds stop at the budget, and what was spent is still recorded", asy
   assert.equal(out.message.cost_usd, 0.022);
 });
 
-test("Perplexity is offered no tools", async () => {
+test("Perplexity is offered none of the workspace's tools, only its own web search", async () => {
   const { call, calls } = chatHarness({ ...base, PERPLEXITY_API_KEY: "p" }, () =>
-    json({ choices: [{ message: { content: "Answer" } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+    json({ object: "response", status: "completed", model: "perplexity/sonar", output: [{ type: "message", content: [{ type: "output_text", text: "Answer" }] }], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } }));
   const t = await newThread(call, "perplexity");
   await call("chat", { threadId: t.id, content: "Q" });
-  assert.equal(calls[0]!.body.tools, undefined);
+  assert.deepEqual(calls[0]!.body.tools, [{ type: "web_search" }]);
 });

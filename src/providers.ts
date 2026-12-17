@@ -24,6 +24,8 @@ export interface ReportedUsage {
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
   reasoningTokens: number | null;
+  /** Perplexity Agent API only: the provider's own USD total for the call, tool calls included. Observation only; settlement still prices tokens (src/budget.ts). */
+  reportedCostUsd?: number;
 }
 
 export interface ChatResult {
@@ -33,6 +35,13 @@ export interface ChatResult {
   outputTokens: number;
   /** True when the provider stopped because the reply hit the output-token limit, so the text is cut off. */
   truncated?: boolean;
+  /**
+   * ARN-12 A07: the provider answered and reported usage (still settled by the caller) but gave no usable reply: a
+   * refusal, a content filter, a stop the engine never asks for, or an unfinished Agent API status. A short fixed
+   * classification, never provider or model text. The caller must not use `text` when this is set (callModel turns it
+   * into a permanent provider error, never replayed).
+   */
+  declined?: string;
 }
 
 export interface ModelClient {
@@ -65,14 +74,22 @@ async function postJson(f: Fetch, provider: string, url: string, headers: Record
   let res: Response;
   let text: string;
   for (let attempt = 0; ; attempt++) {
-    res = await f(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify(body),
-      redirect: "error", // Do not silently repeat a POST or send its body to a different origin.
-      signal: AbortSignal.timeout(120_000),
-    });
-    text = await res.text();
+    try {
+      res = await f(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+        redirect: "error", // Do not silently repeat a POST or send its body to a different origin.
+        signal: AbortSignal.timeout(120_000),
+      });
+      text = await res.text();
+    } catch (e) {
+      // ARN-12 A07: a timeout, dropped connection or refused redirect leaves no complete answer. The request may still
+      // have reached the provider and been billed, so the outcome is unknown: the caller keeps the worst-case
+      // reservation (src/orchestrator.ts callModel) and only a fresh admission may send it again.
+      const why = e instanceof Error ? e.message : String(e);
+      throw new ProviderError(provider, 0, `No complete response (${why.slice(0, 200)}); outcome unknown, the request may have been billed`);
+    }
     const wait = retryDelaysMs[attempt];
     if (res.ok || !retryBusy || !RETRYABLE.has(res.status) || wait === undefined) break;
     await new Promise((r) => setTimeout(r, wait));
@@ -146,6 +163,25 @@ function splitSystem(messages: ChatMessage[]): { system: string; rest: ChatMessa
   return { system, rest: messages.filter((m) => m.role !== "system") };
 }
 
+type Outcome = { truncated: boolean; declined?: string };
+// Documented stop values the engine never asks for, by name; any other value is "unknown". Provider text never
+// reaches a task comment.
+const KNOWN_UNUSED = new Set(["tool_use", "pause_turn", "tool_calls", "function_call", "failed", "in_progress", "queued", "cancelled"]);
+const reasonLabel = (value: unknown): string => typeof value === "string" && KNOWN_UNUSED.has(value) ? value : "unknown";
+const withDeclined = (o: Outcome) => ({ truncated: o.truncated, ...(o.declined ? { declined: o.declined } : {}) });
+
+/**
+ * ARN-12 A07: stop reasons from the Messages API reference (platform.claude.com, "Stop reasons and fallback", read
+ * 2026-12-16). The engine sends no tools, so tool_use and pause_turn are not expected. A refusal arrives as HTTP 200
+ * and is not an answer; anything unlisted is declined rather than read as a finished reply.
+ */
+function anthropicStop(reason: unknown): Outcome {
+  if (reason === "end_turn" || reason === "stop_sequence") return { truncated: false };
+  if (reason === "max_tokens" || reason === "model_context_window_exceeded") return { truncated: true };
+  if (reason === "refusal") return { truncated: false, declined: "refusal" };
+  return { truncated: false, declined: `unexpected stop reason ${reasonLabel(reason)}` };
+}
+
 export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch): ModelClient {
   return {
     async chat(messages, { maxOutputTokens, cache }) {
@@ -160,23 +196,44 @@ export function anthropicClient(apiKey: string, model: string, f: Fetch = fetch)
         { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
         { model, max_tokens: maxOutputTokens, ...body },
       );
-      const text = (j.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
+      if (j?.type !== "message" || j?.role !== "assistant" || !Array.isArray(j.content)) throw new ProviderError("anthropic", 200, "Invalid response shape");
       const reportedUsage = observedUsage("anthropic", model, j, maxOutputTokens);
-      return { text, inputTokens: reportedUsage.totalInputTokens, outputTokens: reportedUsage.outputTokens, reportedUsage, truncated: j.stop_reason === "max_tokens" };
+      const text = j.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("");
+      return { text, inputTokens: reportedUsage.totalInputTokens, outputTokens: reportedUsage.outputTokens, reportedUsage, ...withDeclined(anthropicStop(j.stop_reason)) };
     },
   };
 }
 
-/** OpenAI and Perplexity both speak the chat-completions shape. */
+/**
+ * ARN-12 A07: the first choice of a Chat Completions answer (developers.openai.com chat completion object, read
+ * 2026-12-16). finish_reason is stop, length, tool_calls, content_filter or the deprecated function_call. The engine
+ * sends no tools, and a refusal or a filtered reply is not an answer, so only stop and length are accepted. A missing
+ * message or non-text content fails as malformed; a refusal, null content or another stop is declined.
+ */
+function chatCompletionsAnswer(provider: string, j: any): Outcome & { text: string } {
+  const choice = Array.isArray(j?.choices) ? j.choices[0] : undefined;
+  const message = choice?.message;
+  if (!message || typeof message !== "object") throw new ProviderError(provider, 200, "Missing response message");
+  const content = message.content;
+  if (content != null && typeof content !== "string") throw new ProviderError(provider, 200, "Invalid response text");
+  const text: string = content ?? "";
+  if (typeof message.refusal === "string" && message.refusal.trim()) return { text, truncated: false, declined: "refusal" };
+  const reason = choice.finish_reason;
+  if (reason === "content_filter") return { text, truncated: false, declined: "content filter" };
+  if (reason !== "stop" && reason !== "length") return { text, truncated: false, declined: `unexpected stop reason ${reasonLabel(reason)}` };
+  if (content == null) return { text, truncated: false, declined: "no text content" };
+  return { text, truncated: reason === "length" };
+}
+
+/** OpenAI speaks the chat-completions shape. Perplexity moved to its Agent API (perplexityAgentClient). */
 export function chatCompletionsClient(provider: string, baseUrl: string, apiKey: string, model: string, f: Fetch = fetch): ModelClient {
   return {
     async chat(messages, { maxOutputTokens }) {
       const body: Record<string, unknown> = { model, messages: messages.map(chatCompletionsMessage) };
       body[provider === "openai" ? "max_completion_tokens" : "max_tokens"] = maxOutputTokens;
       const j = await postJson(f, provider, `${baseUrl}/chat/completions`, { authorization: `Bearer ${apiKey}` }, body);
-      const text = j.choices?.[0]?.message?.content ?? "";
-      if (typeof text !== "string") throw new ProviderError(provider, 200, "Invalid response text");
       const reportedUsage = observedUsage(provider, model, j, maxOutputTokens);
+      const { text, ...outcome } = chatCompletionsAnswer(provider, j);
       const citations: string[] = Array.isArray(j.citations) ? j.citations : [];
       const withCites = citations.length ? `${text}\n\nSources:\n${citations.map((c) => `- ${c}`).join("\n")}` : text;
       return {
@@ -184,7 +241,93 @@ export function chatCompletionsClient(provider: string, baseUrl: string, apiKey:
         inputTokens: reportedUsage.totalInputTokens,
         outputTokens: reportedUsage.outputTokens,
         reportedUsage,
-        truncated: j.choices?.[0]?.finish_reason === "length",
+        ...withDeclined(outcome),
+      };
+    },
+  };
+}
+
+/**
+ * ARN-12 A07: Perplexity's Agent API. Perplexity ended support for Sonar Chat Completions on 2026-09-27 and now serves
+ * those requests by reformulating them as Agent API requests (docs.perplexity.ai, "Migrate from Sonar", read
+ * 2026-12-16), so the engine calls POST /v1/agent directly with the documented fields:
+ * - request: model (provider/model, so "sonar" is sent as "perplexity/sonar"), input (message items), instructions
+ *   (the system prompt), max_output_tokens, tools [web_search], store false, and a small max_steps bound;
+ * - response: status (completed | incomplete | failed | in_progress | queued | cancelled), error, output items
+ *   (message items hold output_text parts; search_results items hold the sources), and usage with input_tokens,
+ *   output_tokens, total_tokens, optional input_tokens_details cache counts and optional cost.total_cost in USD.
+ * Shapes are checked against the documentation and fake responses only; no live call has been made.
+ */
+export const PERPLEXITY_AGENT_URL = "https://api.perplexity.ai/v1/agent";
+const PERPLEXITY_MAX_STEPS = 3;
+
+const agentInput = (m: ChatMessage) => m.role === "user" && m.images?.length
+  ? { type: "message", role: m.role, content: [{ type: "input_text", text: m.content }, ...m.images.map((i) => ({ type: "input_image", image_url: `data:${i.mediaType};base64,${i.data}` }))] }
+  : { type: "message", role: m.role, content: m.content };
+
+function agentUsage(model: string, j: any, maxOutputTokens: number): ReportedUsage {
+  const u = j?.usage;
+  if (!u || typeof u !== "object" || Array.isArray(u)) throw new ProviderError("perplexity", 200, "Missing reported usage");
+  const responseId = identity("perplexity", j.id, "ID"), reportedModel = identity("perplexity", j.model, "model");
+  const totalInputTokens = usageCount("perplexity", u.input_tokens, "input");
+  const outputTokens = usageCount("perplexity", u.output_tokens, "output");
+  const d = u.input_tokens_details;
+  const cacheReadTokens = optionalCount("perplexity", d?.cache_read_input_tokens, "cache read");
+  const cacheWriteTokens = optionalCount("perplexity", d?.cache_creation_input_tokens, "cache write");
+  if (!Number.isSafeInteger(totalInputTokens + outputTokens) || outputTokens > maxOutputTokens || (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) > totalInputTokens) throw new ProviderError("perplexity", 200, "Reported usage exceeds bounds");
+  if (usageCount("perplexity", u.total_tokens, "total") !== totalInputTokens + outputTokens) throw new ProviderError("perplexity", 200, "Inconsistent reported token total");
+  const out: ReportedUsage = { provider: "perplexity", requestedModel: model, reportedModel, responseId, totalInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens: null };
+  if (u.cost != null) {
+    const c = u.cost, total = c?.total_cost;
+    if (c?.currency !== "USD" || typeof total !== "number" || !Number.isFinite(total) || total < 0) throw new ProviderError("perplexity", 200, "Invalid reported cost");
+    out.reportedCostUsd = total;
+  }
+  return out;
+}
+
+function agentSources(output: any[]): string[] {
+  const urls: string[] = [];
+  for (const item of output) {
+    if (item?.type !== "search_results" || !Array.isArray(item.results)) continue;
+    for (const r of item.results) {
+      if (typeof r?.url === "string" && /^https?:\/\/[^\s]{1,2000}$/.test(r.url) && !urls.includes(r.url)) urls.push(r.url);
+    }
+  }
+  return urls.slice(0, 10);
+}
+
+export function perplexityAgentClient(apiKey: string, model: string, f: Fetch = fetch): ModelClient {
+  const agentModel = model.includes("/") ? model : `perplexity/${model}`;
+  return {
+    async chat(messages, { maxOutputTokens }) {
+      const { system, rest } = splitSystem(messages);
+      const j = await postJson(f, "perplexity", PERPLEXITY_AGENT_URL, { authorization: `Bearer ${apiKey}` }, {
+        model: agentModel,
+        input: rest.map(agentInput),
+        ...(system ? { instructions: system } : {}),
+        max_output_tokens: maxOutputTokens,
+        max_steps: PERPLEXITY_MAX_STEPS,
+        tools: [{ type: "web_search" }],
+        store: false,
+      });
+      if (j?.object !== "response" || !Array.isArray(j.output)) throw new ProviderError("perplexity", 200, "Invalid response shape");
+      const reportedUsage = agentUsage(agentModel, j, maxOutputTokens);
+      const parts = j.output.filter((o: any) => o?.type === "message").flatMap((o: any) => Array.isArray(o.content) ? o.content : []);
+      const text: string = parts.filter((p: any) => p?.type === "output_text" && typeof p.text === "string").map((p: any) => p.text).join("");
+      // incomplete: the answer stopped early (for example at max_output_tokens). A reported error, any other
+      // unfinished status or a finished answer with no text is declined (usage still settled), never an empty reply.
+      const outcome: Outcome = j.error != null ? { truncated: false, declined: "provider error" }
+        : j.status === "incomplete" ? { truncated: true }
+        : j.status !== "completed" ? { truncated: false, declined: `status ${reasonLabel(j.status)}` }
+        : !text ? { truncated: false, declined: "no text content" }
+        : { truncated: false };
+      const sources = agentSources(j.output);
+      return {
+        text: sources.length ? `${text}\n\nSources:\n${sources.map((c) => `- ${c}`).join("\n")}` : text,
+        inputTokens: reportedUsage.totalInputTokens,
+        outputTokens: reportedUsage.outputTokens,
+        reportedUsage,
+        ...withDeclined(outcome),
       };
     },
   };
@@ -218,6 +361,15 @@ export function geminiClient(apiKey: string, model: string, f: Fetch = fetch): M
 }
 
 /**
+ * ARN-12 A07 review: the engine builds no Perplexity client yet, even with a key. The Agent API bills Sonar at
+ * $0.25 / $2.50 per million tokens plus each search as a tool call, but the ledger (src/budget.ts) still reserves and
+ * settles at the old $1 / $1 plus $0.012 per request, so a call could cost more than it reserved and the excess would
+ * go unrecorded. The hold lifts only in the change that brings owner-approved Agent API rates, including search
+ * costs, into reservation and settlement (ARN-12 B01).
+ */
+export const PERPLEXITY_ENGINE_HOLD = "Perplexity held: its Agent API rates and search costs are not yet in the ledger (ARN-12 B01)";
+
+/**
  * Builds a client for each agent whose API key is present. Missing keys simply leave that agent offline.
  * Suspended agents (ARN-115) get no client even when their key is present, so they can never be called.
  */
@@ -229,6 +381,6 @@ export function buildClients(cfg: Config, f: Fetch = fetch): Partial<Record<Agen
   add("claude", cfg.keys.anthropic, (k) => anthropicClient(k, cfg.models.claude, f));
   add("chatgpt", cfg.keys.openai, (k) => chatCompletionsClient("openai", "https://api.openai.com/v1", k, cfg.models.chatgpt, f));
   add("gemini", cfg.keys.gemini, (k) => geminiClient(k, cfg.models.gemini, f));
-  add("perplexity", cfg.keys.perplexity, (k) => chatCompletionsClient("perplexity", "https://api.perplexity.ai", k, cfg.models.perplexity, f));
+  if (cfg.keys.perplexity && !isSuspended("perplexity")) console.log(`[providers] ${PERPLEXITY_ENGINE_HOLD}; no client built.`);
   return out;
 }

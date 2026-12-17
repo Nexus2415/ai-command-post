@@ -334,6 +334,54 @@ const RULES = `Rules you must follow:
  */
 const ONE_SHOT = { cache: false } as const;
 
+/**
+ * ARN-12 A07: when a provider answers but gives no usable reply (refusal, content filter, unexpected stop), the issue
+ * gets this comment and no model is called on it again, on any path (planning, objectives, goal review, work,
+ * reconciliation), until the owner deletes the comment. Without it a planning path would ask again on every run and
+ * pay for each refusal. Anyone who can comment can add a hold; only removing it lets calls resume.
+ */
+export const DECLINED_MARKER = "## Provider gave no usable reply";
+const declinedHolds = new WeakMap<Deps, Map<string, string | null>>();
+const holdText = (label: string) => `Held: an earlier model call on this issue gave no usable reply (${label}); not retrying automatically. The owner can delete the "${DECLINED_MARKER}" comment to allow calls again.`;
+async function declinedHold(d: Deps, issue: Issue): Promise<string | null> {
+  let holds = declinedHolds.get(d);
+  if (!holds) declinedHolds.set(d, (holds = new Map()));
+  if (!holds.has(issue.id)) {
+    const marked = (await d.store.getComments(issue.id)).find((c) => c.body.startsWith(DECLINED_MARKER));
+    // A declined call whose hold comment was never confirmed is held by its ledger entry instead. Once the comment is
+    // seen, read back here or written now, the entry is marked confirmed, so the owner can still lift the hold by
+    // deleting the comment. Reading it back counts too: a save whose acknowledgement was lost leaves the comment in
+    // place and the entry unconfirmed (Codex review of #228).
+    const pending = d.budget.unconfirmedDeclined(issue.identifier);
+    const label = marked ? /\(([a-z_ ]{1,60})\)/.exec(marked.body)?.[1] ?? "unknown" : pending[0]?.declined ?? null;
+    if (pending.length && (marked || await writeHoldComment(d, pending[0]!.agent, issue, label!))) {
+      for (const e of pending) if (e.id) d.budget.markDeclined(e.id, e.declined!, true);
+    }
+    holds.set(issue.id, label ? holdText(label) : null);
+  }
+  return holds.get(issue.id) ?? null;
+}
+
+async function writeHoldComment(d: Deps, agent: AgentKey, issue: Issue, label: string): Promise<boolean> {
+  try {
+    await d.store.comment(issue.id, `${DECLINED_MARKER}\n\n${AGENTS[agent].name} gave no usable reply (${label}). The engine will not call a model on this issue again until the owner deletes this comment.`);
+    return true;
+  } catch (e) {
+    console.log(`[declined] ${issue.identifier}: hold comment not saved (${e instanceof Error ? e.message : String(e)}); the ledger entry holds the issue`);
+    return false;
+  }
+}
+
+async function holdDeclined(d: Deps, agent: AgentKey, issue: Issue, label: string, reservationId: string | undefined): Promise<void> {
+  let holds = declinedHolds.get(d);
+  if (!holds) declinedHolds.set(d, (holds = new Map()));
+  holds.set(issue.id, holdText(label));
+  // Two durable records: the hold comment, and the call's own ledger entry (checkpointed with the settlement), which
+  // holds the issue in later runs if the comment could not be saved (Codex review of #228).
+  const saved = await writeHoldComment(d, agent, issue, label);
+  if (reservationId) d.budget.markDeclined(reservationId, label, saved);
+}
+
 async function callModel(
   d: Deps,
   agent: AgentKey,
@@ -350,6 +398,8 @@ async function callModel(
   if (stop) return { blocked: stop };
   const client = d.clients[agent];
   if (!client) return { blocked: `${AGENTS[agent].name} has no API key configured` };
+  const held = await declinedHold(d, issue);
+  if (held) return { blocked: held };
   const paid = !d.budget.rates[agent].freeTier;
   const checkpoint = d.ledgerCheckpoint;
   // The real CLI always wires this boundary. A dry run cannot persist an actual paid reservation.
@@ -380,13 +430,20 @@ async function callModel(
   const r = await client.chat(messages, { maxOutputTokens: maxOut, ...(opts.cache === false ? { cache: false } : {}) });
   // ARN-172: settle against the provider's own usage report. A failed or lost call keeps its worst-case reservation.
   const settled = r.reportedUsage && reserved.id ? d.budget.settle(reserved.id, r.reportedUsage) : null;
-  if (paid && checkpoint && settled) {
+  // ARN-12 A07: a declined reply's hold is made durable before anything else can return. It is written even while
+  // Stop everything is on, because a hold only takes authority away: skipping it would let the next run, after the
+  // switch is cleared or a checkpoint failure, pay for the same refused call again (Codex review of #228).
+  if (r.declined) await holdDeclined(d, agent, issue, r.declined, reserved.id);
+  if (paid && checkpoint && (settled || r.declined)) {
     try { await checkpoint.save(d.budget.snapshot()); }
     catch { return { blocked: checkpoint.failure ?? "Paid execution held: settlement not confirmed" }; }
   }
   // ARN-205: one line per call so caching's saving is measurable from the run log (estimate vs the provider's report).
   const u = r.reportedUsage;
   if (u) console.log(`[usage] ${issue.identifier}${member ? ` ${member.id}` : ""}: in ${u.totalInputTokens} (cache read ${u.cacheReadTokens ?? 0}, write ${u.cacheWriteTokens ?? 0}), out ${u.outputTokens}; estimated $${reserved.usd.toFixed(4)}, real $${settled?.reportedUsd?.toFixed(4) ?? "?"}`);
+  // ARN-12 A07: a refusal, filtered reply or unexpected stop is settled above but never used as a reply. It fails like a
+  // malformed response (a permanent provider error, never replayed). Only the fixed classification is shown.
+  if (r.declined) throw new ProviderError(r.reportedUsage?.provider ?? agent, 200, `gave no usable reply (${r.declined})`);
   if (meta) meta.truncated = r.truncated === true;
   return r.text;
 }

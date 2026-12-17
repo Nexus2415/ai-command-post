@@ -34,6 +34,7 @@ function harness(env: Record<string, string> = base, fail: (model: string, n: nu
     const n = calls.filter((c) => c.model === model).length;
     const text = say(model, n) ?? `${TEXT[model]} (call ${n})`;
     if (model === "claude") return json({ content: [{ type: "text", text }], usage: { input_tokens: 1000, output_tokens: 500 } });
+    if (model === "perplexity") return json({ id: "synthetic-response", object: "response", status: "completed", model: "perplexity/sonar", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: text }] }], usage: { input_tokens: 100, output_tokens: 50, total_tokens: 100+50 } });
     return json({ choices: [{ message: { content: text } }], usage: { prompt_tokens: 100, completion_tokens: 50 } });
   }) as typeof fetch;
   const call = (action: string, args: object = {}) =>
@@ -73,7 +74,7 @@ test("a full roundtable: answers, anonymised critiques, one conclusion, all save
   assert.doesNotMatch(prompt, /Claude|ChatGPT|Perplexity/);
   assert.match(prompt, /\nConflicts: every point where the answers contradict each other/, "disagreements are named and settled");
   assert.match(prompt, /\nRevised answer: /);
-  for (const c of round2) assert.equal(c.body.messages.length, c.model === "claude" ? 1 : 2, "only the roundtable prompt is sent (plus the system message)");
+  for (const c of round2) assert.equal((c.body.messages ?? c.body.input).length, c.model === "chatgpt" ? 2 : 1, "only the roundtable prompt is sent (plus the system message)");
 
   const syn = await call("roundtable", { step: "synthesize", threadId: t.id, models: ALL });
   assert.equal(syn.status, 200);

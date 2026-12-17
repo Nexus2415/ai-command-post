@@ -25,6 +25,7 @@ function harness(env: Record<string, string>, store = createMemoryStore()) {
   const fakeFetch = (async (url: any, init: any) => {
     calls.push({ url: String(url), body: JSON.parse(init.body) });
     if (String(url).includes("anthropic.com")) return new Response(JSON.stringify({ content: [{ type: "text", text: "I see it" }], usage: { input_tokens: 10, output_tokens: 10 } }));
+    if (String(url).includes("perplexity")) return new Response(JSON.stringify({ object: "response", status: "completed", model: "perplexity/sonar", output: [{ type: "message", content: [{ type: "output_text", text: "I see it too" }] }], usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } }));
     return new Response(JSON.stringify({ choices: [{ message: { content: "I see it too" } }], usage: { prompt_tokens: 10, completion_tokens: 10 } }));
   }) as typeof fetch;
   const call = (action: string, args: object = {}) =>
@@ -118,7 +119,7 @@ test("Perplexity never gets the files; it is told it can't open them", async () 
   const t = await thread(call, "perplexity");
   const img = await up(call, t.id, "photo.png", "image/png", PNG);
   assert.equal((await call("chat", { threadId: t.id, content: "What is it?", files: [img.id] })).status, 200);
-  const last = calls[0]!.body.messages.at(-1);
+  const last = calls[0]!.body.input.at(-1);
   assert.equal(typeof last.content, "string");
   assert.match(last.content, /can't open attached files/);
   assert.doesNotMatch(JSON.stringify(calls[0]!.body), new RegExp(PNG.slice(0, 20).replace(/[+/]/g, "\\$&")));

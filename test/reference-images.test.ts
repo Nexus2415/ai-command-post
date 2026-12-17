@@ -67,7 +67,7 @@ function capture(response: unknown) {
 const withPic: ChatMessage[] = [{ role: "system", content: "sys" }, { role: "user", content: "Build this", images: [{ mediaType: "image/jpeg", data: "QUJD" }] }, { role: "assistant", content: "ok" }];
 
 test("Anthropic gets base64 image blocks before the text; plain messages stay plain strings", async () => {
-  const { f, bodies } = capture({ id: "msg_1", model: "m", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 10, output_tokens: 2 } });
+  const { f, bodies } = capture({ id: "msg_1", type: "message", role: "assistant", stop_reason: "end_turn", model: "m", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 10, output_tokens: 2 } });
   await anthropicClient("k", "m", f).chat(withPic, { maxOutputTokens: 100 });
   assert.deepEqual(bodies[0].messages, [
     { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "QUJD" } }, { type: "text", text: "Build this" }] },
