@@ -106,7 +106,8 @@ test("Claude gets MCP tools in a chat, and the page lists the server as a plugin
   const p = (await call("create_project", { name: "P" })).body as any;
   const t = ((await call("create_thread", { projectId: p.project.id, title: "T", model: "claude" })).body as any).thread;
   const out = (await call("chat", { threadId: t.id, content: "Find the plan" })).body as any;
-  assert.deepEqual(modelBodies[0].tools.map((x: any) => x.name), ["mcp_notes_search", "mcp_notes_export_all"]);
+  // The approval-gate email draft (ARN-285) is offered without any key; it only saves a proposal.
+  assert.deepEqual(modelBodies[0].tools.map((x: any) => x.name).filter((n: string) => !n.startsWith("propose_")), ["mcp_notes_search", "mcp_notes_export_all"]);
   assert.match(modelBodies[1].messages.at(-1).content[0].content, /Found: launch plan/);
   assert.match(out.message.content, /Tools used: mcp_notes_search/);
   const status = (await call("models")).body as any;

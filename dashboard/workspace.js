@@ -482,7 +482,14 @@
       li.append(el("span", "what", a.label + (a.status === "proposed" ? "" : " · " + (ACTION_STATUS[a.status] || a.status))));
       li.append(el("span", "note", a.where + " · proposed by " + (MODEL_NAMES[a.proposedBy] || "an AI") + " · " + when(a.createdAt)));
       li.append(el("pre", "", a.text));
-      if (a.result) li.append(el("span", "note", a.result + (a.resultUrl ? " " + a.resultUrl : "")));
+      if (a.result) {
+        // ARN-285: an approved email draft comes back as a mail link with the exact approved text; it opens the
+        // owner's own mail app and sends nothing by itself. Any other result link stays plain text, as before.
+        const draft = a.kind === "email_draft" && typeof a.resultUrl === "string" && a.resultUrl.startsWith("mailto:");
+        const note = el("span", "note", a.result + (a.resultUrl && !draft ? " " + a.resultUrl : ""));
+        if (draft) { const link = el("a", "", " Open the draft in your mail app"); link.href = a.resultUrl; note.append(link); }
+        li.append(note);
+      }
       if (a.status === "proposed") {
         const row = el("div", "row");
         const yes = el("button", "btn", "Approve"); yes.type = "button";
