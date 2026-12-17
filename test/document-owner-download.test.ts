@@ -58,9 +58,10 @@ test("owner download serves each engine format with its own type, and its checks
     const r = await ownerDocumentDownload(req(), env, scope, async () => ({ ok: true, receipt: rec, data: f.data.toString("base64") }), now);
     assert.equal(r.status, 200, f.filename);
     assert.deepEqual(r.body, f.data);
-    assert.equal(r.headers["Content-Type"], f.mime);
-    assert.equal(r.headers["Content-Disposition"], `attachment; filename="${f.filename}"`);
-    assert.equal(r.headers["X-Content-Type-Options"], "nosniff");
+    const h = r.headers as Record<string, string>;
+    assert.equal(h["Content-Type"], f.mime);
+    assert.equal(h["Content-Disposition"], `attachment; filename="${f.filename}"`);
+    assert.equal(h["X-Content-Type-Options"], "nosniff");
   }
 });
 
