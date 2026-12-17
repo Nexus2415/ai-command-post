@@ -209,3 +209,16 @@ test("ARN-287: thread titles are read in one GET for well-formed ids only", asyn
   assert.equal(u.searchParams.get("id"), `in.(${a},${b})`);
   assert.equal(u.searchParams.get("select"), "id,project_id,title");
 });
+
+test("ARN-287: the workspace page has no duplicate element ids, and the inbox script only uses its own", async () => {
+  const { readFileSync } = await import("node:fs");
+  const html = readFileSync(new URL("../dashboard/workspace.html", import.meta.url), "utf8");
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(ids.filter((v, i) => ids.indexOf(v) !== i), [], "every id appears once");
+  const js = readFileSync(new URL("../dashboard/workspace.js", import.meta.url), "utf8");
+  const start = js.indexOf("async function loadInbox()");
+  const body = js.slice(start, js.indexOf("\n  }\n", start));
+  const used = [...body.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(used)].sort(), ["ibH", "ibList", "ibPanel", "ibUnread"]);
+  for (const id of used) assert.ok(ids.includes(id), `${id} exists on the page`);
+});

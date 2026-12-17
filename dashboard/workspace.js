@@ -438,14 +438,14 @@
   // ARN-287: "Needs you", across every project, rebuilt by the server from saved rows on each request. Reading it
   // changes nothing. A part the server couldn't read is named, so an empty list never hides a failure.
   async function loadInbox() {
-    const panel = $("nPanel"), list = $("nList"), unread = $("nUnread");
+    const panel = $("ibPanel"), list = $("ibList"), unread = $("ibUnread");
     let out;
     try { out = await post("inbox", {}); } catch { panel.hidden = false; list.replaceChildren(); unread.hidden = false; unread.textContent = "Couldn't check what waits on you right now."; return; }
     list.replaceChildren();
     unread.hidden = !out.unreadable.length;
     unread.textContent = out.unreadable.length ? "Couldn't read: " + out.unreadable.join(", ") + ". Check again before relying on this list." : "";
     panel.hidden = !out.items.length && !out.unreadable.length;
-    $("nH").textContent = out.count ? "Needs you (" + out.count + ")" : "Needs you";
+    $("ibH").textContent = out.count ? "Needs you (" + out.count + ")" : "Needs you";
     for (const i of out.items) {
       const li = el("li", "acard"); li.dataset.kind = i.kind;
       li.append(el("span", "what", i.title));
