@@ -285,7 +285,7 @@ test("ARN-12 A07: an unconfirmed hold survives the monthly ledger reset, costs n
     assert.equal(counter.calls, 1);
     assert.equal((store.comments.get(cmd.id) ?? []).filter((c) => c.body.startsWith(DECLINED_MARKER)).length, 1);
     assert.equal(later.unconfirmedDeclined(cmd.identifier).length, 0);
-    assert.equal(later.snapshot().held, undefined, "nothing left to carry");
+    assert.ok(later.snapshot().held!.every((e) => e.holdConfirmed === true), "the carried hold stays recorded as confirmed");
 
     // The owner deletes the comment: calls resume.
     store.comments.set(cmd.id, (store.comments.get(cmd.id) ?? []).filter((c) => !c.body.startsWith(DECLINED_MARKER)));
@@ -312,6 +312,30 @@ test("ARN-12 A07: merging ledger copies keeps unconfirmed holds from either copy
     const b = new Budget({ capUsd: 5, path: ledger, now: new Date(2027, 0, 2), remote });
     assert.deepEqual(b.unconfirmedDeclined("T-1").map((e) => e.id).sort(), ["a", "c"]);
     assert.equal(b.spentUsd(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ARN-12 A07: a carried hold confirmed locally stays confirmed when a stale durable copy still has it open", async () => {
+  const { mkdtempSync, rmSync, writeFileSync, readFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "acp-hold-stale-"));
+  try {
+    const ledger = join(dir, "ledger.json");
+    const carried = { at: "2026-12-31T23:00:00.000Z", agent: "chatgpt", issue: "T-1", inputTokens: 1, outputTokens: 1, usd: 0, id: "a", declined: "refusal" };
+    const stale = { month: "2027-01", entries: [], held: [carried] };
+    writeFileSync(ledger, JSON.stringify(stale));
+    const jan = new Date(2027, 0, 2);
+    const first = new Budget({ capUsd: 5, path: ledger, now: jan, remote: stale });
+    assert.equal(first.unconfirmedDeclined("T-1").length, 1);
+    // The engine reads the comment back and confirms; the durable checkpoint then fails, so only the local file has it.
+    first.markDeclined("a", "refusal", true);
+    assert.equal(JSON.parse(readFileSync(ledger, "utf8")).held[0].holdConfirmed, true);
+    const next = new Budget({ capUsd: 5, path: ledger, now: jan, remote: stale });
+    assert.equal(next.unconfirmedDeclined("T-1").length, 0, "the stale open copy doesn't bring the hold back");
+    assert.equal(next.spentUsd(), 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

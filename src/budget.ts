@@ -75,9 +75,10 @@ export interface LedgerState {
   month: string;
   entries: LedgerEntry[];
   /**
-   * ARN-12 A07: declined calls from earlier months whose hold comment was never confirmed. The monthly reset drops
-   * spent entries, but a hold only ends when its comment is confirmed and then deleted by the owner, so these are
-   * carried forward. They are not spend and never count against the cap.
+   * ARN-12 A07: declined calls from earlier months whose hold comment was not confirmed when their month closed. The
+   * monthly reset drops spent entries, but a hold only ends when its comment is confirmed and then deleted by the owner,
+   * so these are carried forward. Once confirmed, an entry stays here marked `holdConfirmed`, so a stale copy of the
+   * ledger can't bring the hold back in a merge. They are not spend and never count against the cap.
    */
   held?: LedgerEntry[];
 }
@@ -85,20 +86,24 @@ export interface LedgerState {
 const unconfirmed = (e: LedgerEntry) => typeof e.declined === "string" && !e.holdConfirmed;
 const entryKey = (e: LedgerEntry) => (typeof e.id === "string" && e.id ? `id:${e.id}` : `${e.at}|${e.agent}|${e.issue}|${e.usd}`);
 
-/** Unconfirmed holds of a ledger, including the entries of its own month when that month is over. */
+/**
+ * Carried holds of a ledger, confirmed ones included as evidence, plus the declined entries of its own month when that
+ * month is over.
+ */
 function carriedHolds(l: LedgerState | null, closing: boolean): LedgerEntry[] {
   if (!l) return [];
-  return [...(l.held ?? []), ...(closing ? l.entries : [])].filter(unconfirmed).map((e) => ({ ...e, usd: 0 }));
+  return [...(l.held ?? []), ...(closing ? l.entries : [])].filter((e) => typeof e.declined === "string").map((e) => ({ ...e, usd: 0 }));
 }
 
-/** Holds from several sources once each; any copy marked confirmed ends the hold. */
+/** Holds from several sources once each; any copy marked confirmed ends the hold, and the confirmation is kept. */
 function unionHolds(lists: LedgerEntry[][], current: LedgerEntry[]): LedgerEntry[] {
   const confirmed = new Set([...lists.flat(), ...current].filter((e) => e.holdConfirmed).map(entryKey));
   const inMonth = new Set(current.map(entryKey));
   const out = new Map<string, LedgerEntry>();
   for (const e of lists.flat()) {
     const k = entryKey(e);
-    if (!confirmed.has(k) && !inMonth.has(k) && !out.has(k)) out.set(k, e);
+    if (inMonth.has(k) || out.has(k)) continue;
+    out.set(k, confirmed.has(k) ? { ...e, holdConfirmed: true } : e);
   }
   return [...out.values()];
 }
@@ -310,11 +315,8 @@ export class Budget {
       if (holdConfirmed) e.holdConfirmed = true;
       else delete e.holdConfirmed;
     }
-    // A carried hold is kept only while unconfirmed: once its comment is confirmed, the comment is the hold.
-    if (h && holdConfirmed) {
-      this.state.held = this.state.held!.filter((x) => x !== h);
-      if (!this.state.held.length) delete this.state.held;
-    }
+    // A carried hold stays recorded once confirmed: the comment is now the hold, and the mark outlives stale copies.
+    if (h && holdConfirmed) h.holdConfirmed = true;
     this.persist();
   }
 
