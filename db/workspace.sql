@@ -111,14 +111,15 @@ create unique index if not exists ws_connectors_name_idx on ws_connectors (name)
 alter table ws_connectors enable row level security;
 revoke all on ws_connectors from anon, authenticated;
 
--- Approval gate (2026-11-25): actions an AI PROPOSES (create or comment on a Linear issue). Nothing runs until the
+-- Approval gate (2026-11-25): actions an AI PROPOSES (create or comment on a Linear issue; since ARN-285 also an email
+-- draft, which approving never sends: db/email-drafts.sql updates an existing table). Nothing runs until the
 -- owner approves it on the workspace page; see api/_lib/workspace-actions.js. `fingerprint` is the hash of the exact
 -- payload the owner was shown; approving claims the row (proposed -> running) in one conditional update, so an action
 -- runs at most once. A missing table only means no proposals: chat carries on without them.
 create table if not exists ws_actions (
   id uuid primary key default gen_random_uuid(),
   thread_id uuid not null references ws_threads(id) on delete cascade,
-  kind text not null check (kind in ('linear_create_issue', 'linear_comment')),
+  kind text not null check (kind in ('linear_create_issue', 'linear_comment', 'email_draft')),
   payload jsonb not null check (octet_length(payload::text) <= 12000),
   fingerprint text not null check (fingerprint ~ '^[0-9a-f]{32}$'),
   status text not null default 'proposed' check (status in ('proposed', 'running', 'done', 'failed', 'rejected')),

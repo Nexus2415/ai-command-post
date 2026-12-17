@@ -149,6 +149,15 @@ export function createSupabaseStore(env, f = fetch) {
   };
 }
 
+// The memory store keeps the same limits as the ws_actions table in db/workspace.sql, so tests catch a row the
+// database would refuse. Keep this list in step with that table's kind check.
+const ACTION_ROW_KINDS = new Set(["linear_create_issue", "linear_comment", "email_draft"]);
+function actionRowCheck(r) {
+  if (!ACTION_ROW_KINDS.has(r.kind)) throw new StoreError("Workspace storage refused the action kind");
+  if (r.result != null && String(r.result).length > 2_000) throw new StoreError("Workspace storage refused the result");
+  if (r.result_url != null && String(r.result_url).length > 500) throw new StoreError("Workspace storage refused the result URL");
+}
+
 // In-memory store with the same behaviour, for tests and local runs.
 // `control` sets the stop switch: false (running, the default), true (stopped), or "unreadable" to fail the read.
 // `shared` set to "unreadable" makes the shared-threads query fail, to prove nothing is shared then.
@@ -293,12 +302,14 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
     getAction: async (id) => structuredClone(actions.find((a) => a.id === id) ?? null),
     addAction: async (a) => {
       const row = { id: randomUUID(), result: null, result_url: null, decided_at: null, ...structuredClone(a), created_at: now() };
+      actionRowCheck(row);
       actions.push(row);
       return structuredClone(row);
     },
     moveAction: async (id, from, patch) => {
       const a = actions.find((x) => x.id === id && x.status === from);
       if (!a) return null;
+      actionRowCheck({ ...a, ...patch });
       Object.assign(a, structuredClone(patch));
       return structuredClone(a);
     },

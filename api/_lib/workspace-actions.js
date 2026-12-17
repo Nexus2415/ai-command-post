@@ -160,7 +160,9 @@ export const ACTION_KINDS = Object.freeze({
     },
     show: (p) => ({ where: `Email draft to ${p.to} (not sent: you send it yourself)`, text: `Subject: ${p.subject}\n\n${p.body}` }),
     async run(_env, p) {
-      return { text: `Approved draft to ${p.to}. Nothing was sent: open the link in your mail app, review it and send it yourself.`, url: mailLink(p) };
+      // The mail link holds the whole body, too long for the stored result URL (500 characters), so it is not
+      // stored: describeAction rebuilds it from the approved payload, which the fingerprint already checked.
+      return { text: `Approved draft to ${p.to}. Nothing was sent: open the link in your mail app, review it and send it yourself.`, url: null };
     },
   },
 });
@@ -210,6 +212,12 @@ export function buildProposal(toolName, args, { threadId, model, now }) {
   };
 }
 
+// An approved email draft's mail link, rebuilt from its payload (never stored). Anything else has none.
+function draftLink(row) {
+  if (row.kind !== "email_draft" || row.status !== "done") return null;
+  try { return mailLink(ACTION_KINDS.email_draft.check(row.payload, row.payload?.by)); } catch { return null; }
+}
+
 // What the owner sees for one saved action. `confirm` is the fingerprint Approve must send back.
 export function describeAction(row, now) {
   const a = ACTION_KINDS[row.kind];
@@ -220,7 +228,7 @@ export function describeAction(row, now) {
     id: row.id, kind: row.kind, label: a?.label ?? "Unknown action (can't be approved)",
     where: shown?.where ?? "", text: shown?.text ?? "", proposedBy: row.proposed_by,
     status: expired ? "expired" : row.status, createdAt: row.created_at, expiresAt: row.expires_at,
-    decidedAt: row.decided_at ?? null, result: row.result ?? null, resultUrl: row.result_url ?? null,
+    decidedAt: row.decided_at ?? null, result: row.result ?? null, resultUrl: row.result_url ?? draftLink(row),
     confirm: row.status === "proposed" && !expired ? row.fingerprint : null,
   };
 }

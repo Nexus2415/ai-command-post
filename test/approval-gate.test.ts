@@ -269,6 +269,31 @@ test("ARN-285: an approved email draft sends nothing and hands the owner the exa
   assert.equal((await s.call("decide_action", { id: a.id, decision: "approve", confirm: a.confirm })).status, 409, "runs once");
 });
 
+test("ARN-285: a full-size email draft approves; its mail link is rebuilt for the owner, not stored in the 500-character column", async () => {
+  const long = { ...DRAFT, subject: "Quote request ".repeat(14).trim(), body: "Line with spaces & symbols: 100% ok?\n".repeat(105).slice(0, 4_000).trimEnd() };
+  const s = setup([["propose_email_draft", long]]);
+  const t = await newThread(s.call);
+  await s.call("chat", { threadId: t.id, content: "Draft a long quote request" });
+  const a = (await s.call("list_actions", { threadId: t.id })).body.actions[0];
+  const ok = await s.call("decide_action", { id: a.id, decision: "approve", confirm: a.confirm });
+  assert.equal(ok.status, 200, "the database limits don't refuse a full-size draft");
+  assert.equal(ok.body.action.status, "done");
+  assert.equal(s.store._action(a.id).result_url, null, "the long mail link is never stored");
+  const shown = new URL(ok.body.action.resultUrl);
+  assert.equal(shown.searchParams.get("body"), long.body, "the owner still gets the exact approved body");
+  const relisted = (await s.call("list_actions", { threadId: t.id })).body.actions[0];
+  assert.equal(relisted.resultUrl, ok.body.action.resultUrl, "the link is the same after a reload");
+});
+
+test("ARN-285: the memory store refuses rows the ws_actions table would refuse", async () => {
+  const s = setup([["propose_email_draft", DRAFT]]);
+  const t = await newThread(s.call);
+  await s.call("chat", { threadId: t.id, content: "Draft it" });
+  const a = (await s.call("list_actions", { threadId: t.id })).body.actions[0];
+  await assert.rejects(s.store.moveAction(a.id, "proposed", { result_url: "x".repeat(501) }), /result URL/);
+  await assert.rejects(s.store.addAction({ ...s.store._action(a.id), kind: "email_send" }), /action kind/);
+});
+
 test("ARN-285: email drafts refuse extra recipients, header tricks, bad addresses and owner-only words", async () => {
   const s = setup([
     ["propose_email_draft", { ...DRAFT, to: "a@example.com, b@example.com" }],
