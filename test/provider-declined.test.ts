@@ -204,3 +204,115 @@ test("ARN-12 A07: if the hold comment can't be saved, the call's ledger entry ho
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ARN-12 A07: a hold comment saved without an acknowledgement is confirmed when a later run reads it, so the owner can still lift it", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { COMMAND_MARKER, DECLINED_MARKER } = await import("../src/orchestrator.ts");
+  const { monthKey } = await import("../src/budget.ts");
+  const dir = mkdtempSync(join(tmpdir(), "acp-hold-ack-"));
+  try {
+    const ledger = join(dir, "ledger.json");
+    const rates = { ...DEFAULT_RATES, chatgpt: { inputPerM: 1, outputPerM: 1, freeTier: false } };
+    const store = new MemoryStore();
+    const cmd = store.add({ title: "[ChatGPT] Synthetic command", description: `**${COMMAND_MARKER}**\n\nPlan it.` });
+    const realComment = store.comment.bind(store);
+    let loseAck = true;
+    // Linear saves the comment, but the engine never hears back.
+    store.comment = async (id: string, body: string) => {
+      await realComment(id, body);
+      if (loseAck && body.startsWith(DECLINED_MARKER)) throw new Error("synthetic lost acknowledgement");
+    };
+    const counter = { calls: 0 };
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, new Budget({ capUsd: 5, path: ledger, rates, resetMonth: monthKey() })));
+    assert.equal(counter.calls, 1);
+    assert.equal(new Budget({ capUsd: 5, path: ledger, rates }).unconfirmedDeclined(cmd.identifier).length, 1, "the run thinks the write failed");
+
+    // Next run reads the saved comment back: still held, nothing written twice, and the ledger entry is confirmed.
+    loseAck = false;
+    const second = new Budget({ capUsd: 5, path: ledger, rates });
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, second));
+    assert.equal(counter.calls, 1, "no second paid call");
+    assert.equal((store.comments.get(cmd.id) ?? []).filter((c) => c.body.startsWith(DECLINED_MARKER)).length, 1);
+    assert.equal(second.unconfirmedDeclined(cmd.identifier).length, 0);
+
+    // The owner deletes the comment: calls resume, and no hold comment is recreated.
+    store.comments.set(cmd.id, (store.comments.get(cmd.id) ?? []).filter((c) => !c.body.startsWith(DECLINED_MARKER)));
+    let resumed = 0;
+    const planner: ModelClient = { async chat() { resumed += 1; return { text: JSON.stringify({ summary: "s", tasks: [] }), inputTokens: 1, outputTokens: 1 }; } };
+    await tick(deps(store, { chatgpt: planner }, new Budget({ capUsd: 5, path: ledger, rates })));
+    assert.equal(resumed, 1);
+    assert.equal((store.comments.get(cmd.id) ?? []).filter((c) => c.body.startsWith(DECLINED_MARKER)).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ARN-12 A07: an unconfirmed hold survives the monthly ledger reset, costs nothing in the new month and still holds the issue", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { COMMAND_MARKER, DECLINED_MARKER } = await import("../src/orchestrator.ts");
+  const dir = mkdtempSync(join(tmpdir(), "acp-hold-month-"));
+  try {
+    const ledger = join(dir, "ledger.json");
+    const rates = { ...DEFAULT_RATES, chatgpt: { inputPerM: 1, outputPerM: 1, freeTier: false } };
+    const store = new MemoryStore();
+    const cmd = store.add({ title: "[ChatGPT] Synthetic command", description: `**${COMMAND_MARKER}**\n\nPlan it.` });
+    const realComment = store.comment.bind(store);
+    let failHold = true;
+    store.comment = async (id: string, body: string) => {
+      if (failHold && body.startsWith(DECLINED_MARKER)) throw new Error("synthetic Linear write failure");
+      return realComment(id, body);
+    };
+    const counter = { calls: 0 };
+    const dec31 = new Date(2026, 11, 31, 23, 50), jan1 = new Date(2027, 0, 1, 0, 10);
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, new Budget({ capUsd: 5, path: ledger, rates, now: dec31, resetMonth: "2026-12" })));
+    assert.equal(counter.calls, 1);
+
+    // January: the spend resets, the hold does not. The comment still can't be saved, so the ledger keeps holding.
+    const jan = new Budget({ capUsd: 5, path: ledger, rates, now: jan1 });
+    assert.equal(jan.spentUsd(), 0, "carried holds are not spend");
+    assert.equal(jan.unconfirmedDeclined(cmd.identifier).length, 1);
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, jan));
+    assert.equal(counter.calls, 1, "no second paid call across the month boundary");
+
+    // The comment can be saved again: the next run writes it and the carried hold is released to the comment.
+    failHold = false;
+    const later = new Budget({ capUsd: 5, path: ledger, rates, now: jan1 });
+    await tick(deps(store, { chatgpt: refusingPlanner(counter) }, later));
+    assert.equal(counter.calls, 1);
+    assert.equal((store.comments.get(cmd.id) ?? []).filter((c) => c.body.startsWith(DECLINED_MARKER)).length, 1);
+    assert.equal(later.unconfirmedDeclined(cmd.identifier).length, 0);
+    assert.equal(later.snapshot().held, undefined, "nothing left to carry");
+
+    // The owner deletes the comment: calls resume.
+    store.comments.set(cmd.id, (store.comments.get(cmd.id) ?? []).filter((c) => !c.body.startsWith(DECLINED_MARKER)));
+    let resumed = 0;
+    const planner: ModelClient = { async chat() { resumed += 1; return { text: JSON.stringify({ summary: "s", tasks: [] }), inputTokens: 1, outputTokens: 1 }; } };
+    await tick(deps(store, { chatgpt: planner }, new Budget({ capUsd: 5, path: ledger, rates, now: jan1 })));
+    assert.equal(resumed, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ARN-12 A07: merging ledger copies keeps unconfirmed holds from either copy, and a confirmed copy ends them", async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "acp-hold-merge-"));
+  try {
+    const ledger = join(dir, "ledger.json");
+    const hold = (id: string, extra: object = {}) => ({ at: "2026-12-31T23:00:00.000Z", agent: "chatgpt", issue: "T-1", inputTokens: 1, outputTokens: 1, usd: 0.01, id, declined: "refusal", ...extra });
+    // Local copy: December, one unconfirmed hold. Durable copy: January, already carrying another one.
+    writeFileSync(ledger, JSON.stringify({ month: "2026-12", entries: [hold("a"), hold("b", { holdConfirmed: true })] }));
+    const remote = { month: "2027-01", entries: [], held: [{ ...hold("c"), usd: 0 }] };
+    const b = new Budget({ capUsd: 5, path: ledger, now: new Date(2027, 0, 2), remote });
+    assert.deepEqual(b.unconfirmedDeclined("T-1").map((e) => e.id).sort(), ["a", "c"]);
+    assert.equal(b.spentUsd(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

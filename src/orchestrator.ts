@@ -348,12 +348,13 @@ async function declinedHold(d: Deps, issue: Issue): Promise<string | null> {
   if (!holds) declinedHolds.set(d, (holds = new Map()));
   if (!holds.has(issue.id)) {
     const marked = (await d.store.getComments(issue.id)).find((c) => c.body.startsWith(DECLINED_MARKER));
-    // A declined call whose hold comment was never confirmed is held by its ledger entry instead. The engine writes
-    // the comment now, and only once it is saved marks the entry confirmed, so the owner can still lift the hold by
-    // deleting the comment.
-    const pending = marked ? [] : d.budget.unconfirmedDeclined(issue.identifier);
+    // A declined call whose hold comment was never confirmed is held by its ledger entry instead. Once the comment is
+    // seen, read back here or written now, the entry is marked confirmed, so the owner can still lift the hold by
+    // deleting the comment. Reading it back counts too: a save whose acknowledgement was lost leaves the comment in
+    // place and the entry unconfirmed (Codex review of #228).
+    const pending = d.budget.unconfirmedDeclined(issue.identifier);
     const label = marked ? /\(([a-z_ ]{1,60})\)/.exec(marked.body)?.[1] ?? "unknown" : pending[0]?.declined ?? null;
-    if (pending.length && await writeHoldComment(d, pending[0]!.agent, issue, label!)) {
+    if (pending.length && (marked || await writeHoldComment(d, pending[0]!.agent, issue, label!))) {
       for (const e of pending) if (e.id) d.budget.markDeclined(e.id, e.declined!, true);
     }
     holds.set(issue.id, label ? holdText(label) : null);

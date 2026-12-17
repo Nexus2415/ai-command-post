@@ -74,6 +74,33 @@ export function reportedCostUsd(rate: Rate, u: UsageReport): number {
 export interface LedgerState {
   month: string;
   entries: LedgerEntry[];
+  /**
+   * ARN-12 A07: declined calls from earlier months whose hold comment was never confirmed. The monthly reset drops
+   * spent entries, but a hold only ends when its comment is confirmed and then deleted by the owner, so these are
+   * carried forward. They are not spend and never count against the cap.
+   */
+  held?: LedgerEntry[];
+}
+
+const unconfirmed = (e: LedgerEntry) => typeof e.declined === "string" && !e.holdConfirmed;
+const entryKey = (e: LedgerEntry) => (typeof e.id === "string" && e.id ? `id:${e.id}` : `${e.at}|${e.agent}|${e.issue}|${e.usd}`);
+
+/** Unconfirmed holds of a ledger, including the entries of its own month when that month is over. */
+function carriedHolds(l: LedgerState | null, closing: boolean): LedgerEntry[] {
+  if (!l) return [];
+  return [...(l.held ?? []), ...(closing ? l.entries : [])].filter(unconfirmed).map((e) => ({ ...e, usd: 0 }));
+}
+
+/** Holds from several sources once each; any copy marked confirmed ends the hold. */
+function unionHolds(lists: LedgerEntry[][], current: LedgerEntry[]): LedgerEntry[] {
+  const confirmed = new Set([...lists.flat(), ...current].filter((e) => e.holdConfirmed).map(entryKey));
+  const inMonth = new Set(current.map(entryKey));
+  const out = new Map<string, LedgerEntry>();
+  for (const e of lists.flat()) {
+    const k = entryKey(e);
+    if (!confirmed.has(k) && !inMonth.has(k) && !out.has(k)) out.set(k, e);
+  }
+  return [...out.values()];
 }
 
 /** Title of the Linear project document that keeps a durable copy of the ledger next to the Actions cache. */
@@ -182,6 +209,11 @@ export class Budget {
     if (problem && (this.capUsd <= 0 || opts.resetMonth === month)) problem = null;
     this.ledgerProblem = problem;
     this.state = !problem && loaded && loaded.month === month ? loaded : { month, entries: [] };
+    // A month reset (or an untrusted ledger) still keeps unconfirmed declined holds: they cost nothing and only the
+    // owner ends them (Codex review of #228).
+    const held = unionHolds([carriedHolds(loaded, !!loaded && this.state !== loaded)], this.state.entries);
+    if (held.length) this.state.held = held;
+    else delete this.state.held;
     // With settlement on, calls recorded before it was switched on (or by a run that didn't pass the setting) count at
     // their reported cost too, so one month isn't half estimate, half real. Same rule as settle(): only a report for
     // the priced model, and never an unreported call. The cap itself is untouched.
@@ -271,16 +303,24 @@ export class Budget {
   /** ARN-12 A07: records on the call's own entry that it gave no usable reply, and whether its hold comment was saved. */
   markDeclined(id: string, label: string, holdConfirmed: boolean): void {
     const e = this.state.entries.find((x) => x.id === id);
-    if (!e) return;
-    e.declined = label;
-    if (holdConfirmed) e.holdConfirmed = true;
-    else delete e.holdConfirmed;
+    const h = this.state.held?.find((x) => x.id === id);
+    if (!e && !h) return;
+    if (e) {
+      e.declined = label;
+      if (holdConfirmed) e.holdConfirmed = true;
+      else delete e.holdConfirmed;
+    }
+    // A carried hold is kept only while unconfirmed: once its comment is confirmed, the comment is the hold.
+    if (h && holdConfirmed) {
+      this.state.held = this.state.held!.filter((x) => x !== h);
+      if (!this.state.held.length) delete this.state.held;
+    }
     this.persist();
   }
 
-  /** ARN-12 A07: this month's declined calls on an issue whose hold comment was never confirmed. */
+  /** ARN-12 A07: declined calls on an issue whose hold comment was never confirmed, this month's and carried ones. */
   unconfirmedDeclined(issue: string): LedgerEntry[] {
-    return this.state.entries.filter((e) => e.issue === issue && typeof e.declined === "string" && !e.holdConfirmed);
+    return [...this.state.entries, ...(this.state.held ?? [])].filter((e) => e.issue === issue && unconfirmed(e));
   }
 
   settle(id: string, u: UsageReport): LedgerEntry | null {
@@ -320,7 +360,14 @@ export class Budget {
 
 /** Union of two ledgers: the later month wins; within one month every distinct entry is kept once. */
 function mergeLedgers(a: LedgerState | null, b: LedgerState): LedgerState {
-  if (a && a.month > b.month) return a;
+  const merged = mergeMonth(a, b);
+  // Unconfirmed holds survive whichever month wins, from both copies (ARN-12 A07).
+  const held = unionHolds([carriedHolds(a, !!a && a.month < merged.month), carriedHolds(b, b.month < merged.month)], merged.entries);
+  return held.length ? { ...merged, held } : merged;
+}
+
+function mergeMonth(a: LedgerState | null, b: LedgerState): LedgerState {
+  if (a && a.month > b.month) return { month: a.month, entries: a.entries };
   if (!a || a.month < b.month) a = { month: b.month, entries: [] };
   const seen = new Map<string, LedgerEntry>();
   // A settled copy of a reservation (same id) wins over the unsettled one, so a call is never counted twice.
@@ -339,11 +386,12 @@ function mergeLedgers(a: LedgerState | null, b: LedgerState): LedgerState {
 function validLedger(v: unknown): v is LedgerState {
   if (!v || typeof v !== "object") return false;
   const l = v as Record<string, unknown>;
+  const entryOk = (e: unknown) => {
+    const x = e as Record<string, unknown> | null;
+    return !!x && typeof x["usd"] === "number" && Number.isFinite(x["usd"]) && x["usd"] >= 0;
+  };
   return typeof l["month"] === "string" && /^\d{4}-\d{2}$/.test(l["month"]) && Array.isArray(l["entries"]) &&
-    l["entries"].every((e: unknown) => {
-      const x = e as Record<string, unknown> | null;
-      return !!x && typeof x["usd"] === "number" && Number.isFinite(x["usd"]) && x["usd"] >= 0;
-    });
+    l["entries"].every(entryOk) && (l["held"] === undefined || (Array.isArray(l["held"]) && l["held"].every(entryOk)));
 }
 
 /** Rough token estimate (≈4 chars/token) used only for the pre-call budget check. */
