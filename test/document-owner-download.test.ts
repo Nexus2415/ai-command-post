@@ -36,3 +36,66 @@ test("candidate owner download refuses incorrect scope, altered bytes, malicious
   }
   assert.equal((await ownerDocumentDownload(req(),env,scope,async()=>{throw Error("unavailable");},now)).status,503);
 });
+
+// ARN-288 (ARN-12 A08 slice 3): each engine format, served on its own terms and checked one at a time.
+test("owner download serves each engine format with its own type, and its checks match the engine's", async () => {
+  const { OWNER_FORMATS, MAX_OWNER_DOCUMENT_BYTES } = await import("../api/_lib/document-owner-download.js");
+  const { DOCX_MIME } = await import("../src/document-deliverable.ts");
+  const { PDF_MIME, renderPdf } = await import("../src/document-pdf.ts");
+  const { XLSX_MIME, renderXlsx } = await import("../src/document-xlsx.ts");
+  const { PPTX_MIME, renderPptx } = await import("../src/document-pptx.ts");
+  const { MAX_DOCUMENT_BYTES } = await import("../src/document-linear.ts");
+  assert.deepEqual(Object.fromEntries(Object.entries(OWNER_FORMATS).map(([k, v]) => [k, (v as { mime: string }).mime])), { docx: DOCX_MIME, pdf: PDF_MIME, xlsx: XLSX_MIME, pptx: PPTX_MIME });
+  assert.equal(MAX_OWNER_DOCUMENT_BYTES, MAX_DOCUMENT_BYTES);
+  const files = [
+    file,
+    renderPdf({ filename: "brief.pdf", title: "Synthetic brief", sections: [{ heading: "Findings", paragraphs: ["Private PDF."] }] }),
+    renderXlsx({ filename: "costs.xlsx", sheets: [{ name: "Costs", rows: [["Item", "USD"], ["Tools", 12.5], ["Total", { formula: "SUM(B2:B2)" }]] }] }),
+    renderPptx({ filename: "deck.pptx", title: "Synthetic deck", slides: [{ title: "Why", bullets: ["Private slide."] }] }),
+  ];
+  for (const f of files) {
+    const rec = { ...scope, taskId: id(4), filename: f.filename, mime: f.mime, bytes: f.data.length, sha256: f.sha256 };
+    const r = await ownerDocumentDownload(req(), env, scope, async () => ({ ok: true, receipt: rec, data: f.data.toString("base64") }), now);
+    assert.equal(r.status, 200, f.filename);
+    assert.deepEqual(r.body, f.data);
+    assert.equal(r.headers["Content-Type"], f.mime);
+    assert.equal(r.headers["Content-Disposition"], `attachment; filename="${f.filename}"`);
+    assert.equal(r.headers["X-Content-Type-Options"], "nosniff");
+  }
+});
+
+test("owner download refuses a file whose name, type, first bytes or ending don't all name the same format", async () => {
+  const { renderPdf } = await import("../src/document-pdf.ts");
+  const { renderXlsx } = await import("../src/document-xlsx.ts");
+  const { createHash } = await import("node:crypto");
+  const pdf = renderPdf({ filename: "brief.pdf", title: "Synthetic brief", sections: [{ heading: "Findings", paragraphs: ["Private PDF."] }] });
+  const xlsx = renderXlsx({ filename: "costs.xlsx", sheets: [{ name: "Costs", rows: [["Item", "USD"]] }] });
+  const row = (filename: string, mime: string, data: Buffer) => ({
+    ok: true, receipt: { ...scope, taskId: id(4), filename, mime, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") }, data: data.toString("base64"),
+  });
+  const cut = (b: Buffer, n: number) => b.subarray(0, b.length - n);
+  const cases: [string, ReturnType<typeof row>][] = [
+    ["PDF bytes named as Word", row("brief.docx", file.mime, pdf.data)],
+    ["PDF bytes typed as Word", row("brief.pdf", file.mime, pdf.data)],
+    ["Excel bytes named as PDF", row("costs.pdf", pdf.mime, xlsx.data)],
+    ["Word named as Excel", row("verified.xlsx", xlsx.mime, file.data)],
+    ["Excel named as PowerPoint", row("costs.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", xlsx.data)],
+    ["truncated PDF", row("brief.pdf", pdf.mime, cut(pdf.data, 8))],
+    ["PDF with bytes after the end marker", row("brief.pdf", pdf.mime, Buffer.concat([pdf.data, Buffer.from("<script>")]))],
+    ["truncated spreadsheet", row("costs.xlsx", xlsx.mime, cut(xlsx.data, 10))],
+    ["spreadsheet with bytes appended", row("costs.xlsx", xlsx.mime, Buffer.concat([xlsx.data, Buffer.from("trailing")]))],
+    ["unknown extension", row("costs.csv", "text/csv", xlsx.data)],
+    ["uppercase extension", row("costs.XLSX", xlsx.mime, xlsx.data)],
+    ["over the engine's size cap", row("big.pdf", pdf.mime, Buffer.concat([Buffer.from("%PDF"), Buffer.alloc(300_001), Buffer.from("%%EOF\n")]))],
+  ];
+  for (const [what, r] of cases) {
+    const out = await ownerDocumentDownload(req(), env, scope, async () => r, now);
+    assert.equal(out.status, 503, what);
+    assert.equal(Buffer.isBuffer(out.body), false, what);
+  }
+  // The stored text must be exactly the base64 of the receipt's bytes: no padding tricks or stray characters.
+  const good = row("brief.pdf", pdf.mime, pdf.data);
+  for (const data of [good.data + "AAAA", good.data.slice(0, -4), "*" + good.data.slice(1)]) {
+    assert.equal((await ownerDocumentDownload(req(), env, scope, async () => ({ ...good, data }), now)).status, 503);
+  }
+});
