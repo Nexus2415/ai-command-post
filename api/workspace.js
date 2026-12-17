@@ -27,6 +27,7 @@ import {
   AgentProblem, MAX_AGENTS, RUN_NOW_GAP_MS, checkAgent, cronReady, dayStart, describeSchedule, extractCheckpoint, isDue, monthKey,
   runMessage, threadTitle,
 } from "./_lib/workspace-agents.js";
+import { FAILED_WINDOW_MS, buildInbox } from "./_lib/workspace-inbox.js";
 
 // Vercel: model replies can take a while.
 export const config = { maxDuration: 120 };
@@ -483,6 +484,30 @@ const ACTIONS = Object.freeze({
     console.warn(JSON.stringify({ event: args.stopped ? "stop_everything" : "resume_everything" }));
     const why = await stopReason(store);
     return { stopped: Boolean(why), reason: why };
+  },
+  // ARN-287: the owner's "Needs you" list, rebuilt from durable rows on every request. Read-only: it changes and
+  // sends nothing. A part that can't be read is named as unreadable, never shown as an empty list.
+  async inbox(store, args, env, deps) {
+    const now = deps.now();
+    const read = (p) => p.catch((e) => { if (e instanceof StoreError || e?.name === "TimeoutError" || e instanceof TypeError) return null; throw e; });
+    const [control, waitingRows, failedRows, agents] = await Promise.all([
+      read(store.getControl()),
+      read(store.listWaitingActions(now.toISOString())),
+      read(store.listFailedActions(new Date(now.getTime() - FAILED_WINDOW_MS).toISOString())),
+      read(store.listEnabledAgents()),
+    ]);
+    const view = (rows) => rows?.map((r) => ({ ...describeAction(r, now), threadId: r.thread_id })) ?? null;
+    const waiting = view(waitingRows)?.filter((a) => a.status === "proposed") ?? null;
+    const failed = view(failedRows);
+    // Every thread an item points to, in one read (at most 50 + 20 + the agents), so no item loses its link.
+    const ids = [...new Set([...(waiting ?? []), ...(failed ?? [])].map((a) => a.threadId).concat((agents ?? []).map((a) => a.thread_id))
+      .filter(isId))];
+    const titles = new Map();
+    for (const t of (ids.length ? await read(store.getThreadsByIds(ids)) : []) ?? []) {
+      if (t?.title) titles.set(t.id, { title: t.title, projectId: t.project_id ?? null });
+    }
+    const stopped = control ? control.stopped !== false : null;
+    return buildInbox({ waiting, failed, agents, stopped, timer: cronReady(env), titles, now });
   },
   // Approval gate: this thread's proposed actions, newest first, with what each will do and where.
   async list_actions(store, args, env, deps) {

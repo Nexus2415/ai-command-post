@@ -72,6 +72,13 @@ export function createSupabaseStore(env, f = fetch) {
       const t = (await call("GET", `ws_threads?select=*&id=eq.${id}`))[0];
       return t ? thread(t) : null;
     },
+    // ARN-287 inbox: titles for many threads in one read. Only well-formed ids are asked for.
+    getThreadsByIds: async (ids) => {
+      const ok = ids.filter(isId);
+      if (!ok.length) return [];
+      return (await call("GET", `ws_threads?select=id,project_id,title&id=in.(${ok.join(",")})&limit=${ok.length}`))
+        .map((t) => ({ id: t.id, project_id: t.project_id, title: t.title }));
+    },
     createThread: async (projectId, title, model) =>
       thread(one(await call("POST", `ws_threads?select=*`, { project_id: projectId, title, model }))),
     // Mark a thread private (hidden from every other thread's AI) or shared again. Needs the `private` column.
@@ -143,6 +150,11 @@ export function createSupabaseStore(env, f = fetch) {
     saveBuildScope: async (args) => one(await call("POST","rpc/ws_save_visual_scope",args)),
     listActions: (threadId) => call("GET", `ws_actions?select=${ACTION_COLS}&thread_id=eq.${threadId}&order=created_at.desc&limit=50`),
     getAction: async (id) => (await call("GET", `ws_actions?select=${ACTION_COLS}&id=eq.${id}`))[0] ?? null,
+    // ARN-287 owner inbox (read-only, every thread): proposals still waiting, and approved actions that failed since.
+    listWaitingActions: (nowIso) => call("GET",
+      `ws_actions?select=${ACTION_COLS}&status=eq.proposed&expires_at=gt.${encodeURIComponent(nowIso)}&order=expires_at.asc&limit=50`),
+    listFailedActions: (sinceIso) => call("GET",
+      `ws_actions?select=${ACTION_COLS}&status=eq.failed&decided_at=gte.${encodeURIComponent(sinceIso)}&order=decided_at.desc&limit=20`),
     addAction: async (a) => one(await call("POST", `ws_actions?select=${ACTION_COLS}`, a)),
     // Moves an action on only if it is still in status `from`, in one update: null means someone else got there first.
     moveAction: async (id, from, patch) =>
@@ -180,6 +192,7 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
     },
     listThreads: async (projectId) => threads.filter((t) => t.project_id === projectId).sort(byNewest("updated_at")),
     getThread: async (id) => threads.find((t) => t.id === id) ?? null,
+    getThreadsByIds: async (ids) => threads.filter((t) => ids.includes(t.id)).map((t) => ({ id: t.id, project_id: t.project_id, title: t.title })),
     createThread: async (projectId, title, model) => {
       const at = now();
       const t = { id: randomUUID(), project_id: projectId, title, model, created_at: at, updated_at: at, private: false };
@@ -302,6 +315,10 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
     },
     listActions: async (threadId) => actions.filter((a) => a.thread_id === threadId).sort(byNewest("created_at")).map((a) => structuredClone(a)),
     getAction: async (id) => structuredClone(actions.find((a) => a.id === id) ?? null),
+    listWaitingActions: async (nowIso) => actions.filter((a) => a.status === "proposed" && a.expires_at > nowIso)
+      .sort((x, y) => (x.expires_at < y.expires_at ? -1 : 1)).slice(0, 50).map((a) => structuredClone(a)),
+    listFailedActions: async (sinceIso) => actions.filter((a) => a.status === "failed" && (a.decided_at ?? "") >= sinceIso)
+      .sort(byNewest("decided_at")).slice(0, 20).map((a) => structuredClone(a)),
     addAction: async (a) => {
       const row = { id: randomUUID(), result: null, result_url: null, decided_at: null, ...structuredClone(a), created_at: now() };
       actionRowCheck(row);
@@ -315,6 +332,8 @@ export function createMemoryStore({ control = false, shared = null } = {}) {
       Object.assign(a, structuredClone(patch));
       return structuredClone(a);
     },
+    // Tests: reach a stored agent directly (e.g. to set when it last ran).
+    _agent: (id) => agents.find((a) => a.id === id),
     // Tests: reach a stored action directly (e.g. to tamper with it).
     _action: (id) => actions.find((a) => a.id === id),
     // Tests: flip the switch from "another tab" while a request is running.
