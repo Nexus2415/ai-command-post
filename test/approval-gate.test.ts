@@ -49,6 +49,7 @@ async function newThread(call: any) {
   return (await call("create_thread", { projectId: p.project.id, title: "T", model: "claude" })).body.thread;
 }
 const ISSUE = { title: "[Claude] Draft the Q1 outreach plan", description: "Outline for three segments." };
+const DRAFT = { to: "Vendor@Example.com", subject: "Quote for 40 units", body: "Hi Sam,\n\nCould you send a quote for 40 units by Friday?\n\nDarius" };
 
 test("proposing does nothing outward; approving the exact payload runs it once in the right Linear project", async () => {
   const s = setup([["propose_linear_issue", ISSUE]]);
@@ -206,12 +207,21 @@ test("limits: proposals per reply, and the stop switch blocks proposing", async 
   assert.equal((await stopped.call("list_actions", { threadId: t2.id })).body.actions.length, 0);
 });
 
-test("without the Linear key no propose tools are offered; without the table nothing is saved", async () => {
+test("without the Linear key no Linear propose tools are offered (the email draft needs none); without the table nothing is saved", async () => {
   const s = setup([], { env: { LINEAR_API_KEY: "" } });
   const t = await newThread(s.call);
   await s.call("chat", { threadId: t.id, content: "hi" });
   const tools = s.calls.find((c) => c.url.includes("anthropic"))!.body.tools ?? [];
-  assert.ok(!tools.some((x: any) => x.name.startsWith("propose_")));
+  assert.deepEqual(tools.filter((x: any) => x.name.startsWith("propose_")).map((x: any) => x.name), ["propose_email_draft"]);
+  // A Linear proposal the model makes anyway is not saved: only offered tools can propose.
+  const noKey = setup([["propose_linear_issue", ISSUE], ["propose_email_draft", DRAFT]], { env: { LINEAR_API_KEY: "" } });
+  const t3 = await newThread(noKey.call);
+  await noKey.call("chat", { threadId: t3.id, content: "Do both" });
+  const saved = (await noKey.call("list_actions", { threadId: t3.id })).body.actions;
+  assert.deepEqual(saved.map((a: any) => a.kind), ["email_draft"]);
+  const ok = await noKey.call("decide_action", { id: saved[0].id, decision: "approve", confirm: saved[0].confirm });
+  assert.equal(ok.body.action.status, "done", "approving an email draft needs no Linear key");
+  assert.equal(noKey.linear().length, 0);
 
   const store = createMemoryStore();
   const { StoreError } = await import("../api/_lib/workspace-store.js");
@@ -233,7 +243,6 @@ test("the website's owner-only words match the engine's red tier exactly", () =>
 
 // ---------- ARN-285: email drafts the owner sends himself ----------
 
-const DRAFT = { to: "Vendor@Example.com", subject: "Quote for 40 units", body: "Hi Sam,\n\nCould you send a quote for 40 units by Friday?\n\nDarius" };
 
 test("ARN-285: an approved email draft sends nothing and hands the owner the exact approved text as a mail link", async () => {
   const s = setup([["propose_email_draft", DRAFT]]);

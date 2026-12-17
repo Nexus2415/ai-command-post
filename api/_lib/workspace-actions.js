@@ -172,8 +172,8 @@ export const actionsReady = (env) => Boolean(env.LINEAR_API_KEY);
 
 // Proposal tools as the model sees them. `run` is never called for these: the chat route saves a proposal instead.
 export function proposalTools(env) {
-  if (!actionsReady(env)) return [];
-  return Object.values(ACTION_KINDS).map((a) => ({
+  // ARN-285: each action type is offered only when what it needs is set. The email draft needs no key at all.
+  return Object.values(ACTION_KINDS).filter((a) => a.needsLinear === false || actionsReady(env)).map((a) => ({
     name: a.tool, description: a.description, parameters: a.parameters,
     run: () => { throw new ActionError("Proposals are saved by the workspace, not run."); },
   }));
