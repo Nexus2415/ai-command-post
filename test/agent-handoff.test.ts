@@ -175,8 +175,10 @@ test("engine: a handoff to an offline agent, from a blocked step, or under Stop 
   store = new MemoryStore();
   goal = store.add({ title: "[Goal] C", description: "x" });
   await tick(deps(store, { claude: scripted([plan("claude")]) }));
+  // Allow the new final-reply guard through, then stop at the later handoff check.
   let checks = 0;
-  await tick(deps(store, { claude: scripted([done("ok", { to: "claude", title: "Next", brief: "Next part." })]) }, {}, async () => (++checks <= 3 ? null : STOPPED)));
+  await tick(deps(store, { claude: scripted([done("ok", { to: "claude", title: "Next", brief: "Next part." })]) }, {}, async () => (++checks <= 4 ? null : STOPPED)));
+  assert.equal(store.state(store.kids(goal.id)[0]!.id), "completed", "the final-reply guard passed before Stop changed");
   assert.equal(store.kids(goal.id).length, 1);
   assert.ok(store.bodies(store.kids(goal.id)[0]!.id).some((b) => b.includes("Handoff not made: Stop everything is on.")), "the step ran and only the handoff was stopped");
 });

@@ -8,7 +8,7 @@ import { Budget, DEFAULT_RATES, LedgerCheckpoint, ledgerFromContent, type Ledger
 import { loadConfig, type AgentKey } from "../src/config.ts";
 import { extractJson } from "../src/json.ts";
 import type { Issue, StateType, TaskStore } from "../src/linear.ts";
-import { COMMAND_MARKER, evidenceDigest, isSummary, latestResult, RECONCILED_MARKER, RESULT_MARKER, summaryMatches, tick, type Deps } from "../src/orchestrator.ts";
+import { COMMAND_MARKER, evidenceDigest, isSummary, latestResult, RECONCILED_MARKER, RESULT_MARKER, summaryMatches, tick, work, type Deps } from "../src/orchestrator.ts";
 import { decide } from "../src/policy.ts";
 import { ProviderError, type ChatMessage, type ModelClient } from "../src/providers.ts";
 import { runTool } from "../src/tools.ts";
@@ -1044,4 +1044,59 @@ test("ARN-279: command reconciliation holds outcome writes when Stop changes dur
       assert.ok(fresh.reconciled.includes(cmd.identifier));
     }
   }
+});
+
+test("ARN-281: a final reply arriving after Stop cannot complete a fresh or effectful worker", async () => {
+  const { STOPPED, UNREADABLE } = await import("../src/stop-switch.ts");
+  for (const failure of ["stopped", "unreadable"] as const) {
+    for (const effect of [false, true]) {
+      const store = new MemoryStore();
+      const task = store.add({ title: "[ChatGPT] Synthetic worker" });
+      let interrupted = false;
+      let calls = 0;
+      const d = deps(store, { chatgpt: { async chat() {
+        calls++;
+        if (effect && calls === 1) return { text: JSON.stringify({tool:"linear.comment",input:{body:"Synthetic checkpoint"}}), inputTokens:100, outputTokens:50 };
+        interrupted = true;
+        return { text: JSON.stringify({final:"Unaccepted final reply",status:"done"}), inputTokens:100, outputTokens:50 };
+      } } });
+      d.halt = async () => {
+        if (!interrupted) return null;
+        if (failure === "unreadable") throw new Error("synthetic stop read failure");
+        return STOPPED;
+      };
+      await tick(d);
+      const bodies = () => (store.comments.get(task.id) ?? []).map(c => c.body);
+      assert.equal(calls, effect ? 2 : 1);
+      assert.equal(task.stateType, effect ? "canceled" : "unstarted");
+      assert.ok(!bodies().some(b => b.includes("Unaccepted final reply") || b.startsWith(`${RESULT_MARKER} (ChatGPT, done)`)));
+      assert.equal(bodies().filter(b => b === "Synthetic checkpoint").length, effect ? 1 : 0);
+      if (effect) assert.ok(bodies().some(b => b.includes("automatic replay is off")));
+      else assert.ok(!bodies().some(b => b.startsWith(RESULT_MARKER)));
+      const seen: ChatMessage[][] = [];
+      await tick(deps(store,{chatgpt:scripted([JSON.stringify({final:"Authorized result",status:"done"})],seen)}));
+      assert.equal(seen.length,effect ? 0 : 1);
+      assert.equal(task.stateType,effect ? "canceled" : "completed");
+      assert.equal(bodies().filter(b => b === "Synthetic checkpoint").length,effect ? 1 : 0);
+    }
+  }
+});
+
+test("ARN-281: a stopped recovered worker preserves a verified PR and never requeues its uncertain effects", async () => {
+  const { STOPPED } = await import("../src/stop-switch.ts");
+  const store = new MemoryStore();
+  const task = store.add({title:"[ChatGPT] Synthetic recovery",stateType:"started"});
+  let interrupted = false;
+  const d = deps(store,{chatgpt:{async chat(){
+    interrupted = true;
+    return {text:JSON.stringify({final:"Unaccepted recovery reply",status:"done"}),inputTokens:100,outputTokens:50};
+  }}});
+  d.halt = async () => interrupted ? STOPPED : null;
+  const report = {active:true,planned:[],worked:[],reconciled:[],waiting:[],errors:[]};
+  const url = "https://github.com/acme/app/pull/1";
+  await work(d,task,"chatgpt",report,{recovery:{attempt:1,prs:[{url,repo:"acme/app",branch:"acp/synthetic",verified:true}]}});
+  const bodies = (store.comments.get(task.id) ?? []).map(c=>c.body);
+  assert.equal(task.stateType,"started");
+  assert.ok(bodies.some(b=>b.startsWith(RESULT_MARKER)&&b.includes("automatic replay is off")&&b.includes(url)));
+  assert.ok(!bodies.some(b=>b.includes("Unaccepted recovery reply")||b.startsWith(`${RESULT_MARKER} (ChatGPT, done)`)));
 });

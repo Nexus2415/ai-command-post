@@ -1053,6 +1053,21 @@ export async function work(d: Deps, task: Issue, agent: AgentKey, report: TickRe
     // A tool call in the model's native XML form is read too, instead of burning a reply on "not valid JSON".
     const j = (/<invoke\s+name="/.test(out) ? invokeCall(out) : null) ?? extractJson(out);
     if (j && typeof j["final"] === "string") {
+      // Authorization can change during the final model call. A fresh, tool-free
+      // run can restart safely; an interrupted recovery or attempted tool cannot.
+      const finalStop = await haltReason(d.halt);
+      if (finalStop) {
+        if (!toolCallAttempted && !opts.recovery) {
+          await d.store.setState(task.id, d.cfg.linearTeamKey, "unstarted");
+          await mark("stopped");
+          report.waiting.push(`${task.identifier}: ${finalStop}`);
+        } else {
+          await closeBlocked(d, task, env, `${RESULT_MARKER} (${profile.name}, blocked)\n\n${finalStop} Stopped before applying the final reply; automatic replay is off to avoid duplicating possible side effects.`);
+          await mark("stopped");
+          report.worked.push(`${task.identifier} stopped by Stop everything`);
+        }
+        return;
+      }
       const claimedDone = j["status"] !== "blocked";
       const receipt = currentDocumentReceipt(env);
       const verifiedDoc = env.document && receipt && await env.document.verify(receipt).catch(() => false) && !await haltReason(d.halt) ? receipt : null;
