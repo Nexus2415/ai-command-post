@@ -2,6 +2,7 @@
 // Production uses the Command Post's own Supabase project over its REST API; tests use the memory store.
 import { randomUUID } from "node:crypto";
 import { CANDIDATE_THREADS, MESSAGES_PER_THREAD } from "./workspace-shared.js";
+import { PAYLOAD_MAX_BYTES, payloadBytes } from "./workspace-actions.js";
 
 export const MODELS = Object.freeze(["claude", "chatgpt", "gemini", "perplexity"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -154,6 +155,7 @@ export function createSupabaseStore(env, f = fetch) {
 const ACTION_ROW_KINDS = new Set(["linear_create_issue", "linear_comment", "email_draft"]);
 function actionRowCheck(r) {
   if (!ACTION_ROW_KINDS.has(r.kind)) throw new StoreError("Workspace storage refused the action kind");
+  if (payloadBytes(r.payload) > PAYLOAD_MAX_BYTES) throw new StoreError("Workspace storage refused the payload size");
   if (r.result != null && String(r.result).length > 2_000) throw new StoreError("Workspace storage refused the result");
   if (r.result_url != null && String(r.result_url).length > 500) throw new StoreError("Workspace storage refused the result URL");
 }

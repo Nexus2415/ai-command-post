@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handle } from "../api/workspace.js";
 import { createMemoryStore } from "../api/_lib/workspace-store.js";
-import { ACTION_TTL_MS, MAX_PROPOSALS_PER_REPLY, RED_PATTERNS as SITE_RED, actionFingerprint } from "../api/_lib/workspace-actions.js";
+import { ACTION_TTL_MS, MAX_PROPOSALS_PER_REPLY, RED_PATTERNS as SITE_RED, actionFingerprint, payloadBytes } from "../api/_lib/workspace-actions.js";
 import { TEAM_ID, PROJECT_ID } from "../api/_lib/console-state.js";
 import { RED_PATTERNS as ENGINE_RED } from "../src/policy.ts";
 
@@ -285,6 +285,26 @@ test("ARN-285: a full-size email draft approves; its mail link is rebuilt for th
   assert.equal(relisted.resultUrl, ok.body.action.resultUrl, "the link is the same after a reload");
 });
 
+test("ARN-285: a draft within the character limits but over the table's 12,000-byte payload limit is refused with the real reason", async () => {
+  const wide = { ...DRAFT, body: "你好世界".repeat(1000) };
+  const fits = { ...DRAFT, body: "你好世界".repeat(900) };
+  const s = setup([["propose_email_draft", wide], ["propose_email_draft", fits]]);
+  const t = await newThread(s.call);
+  await s.call("chat", { threadId: t.id, content: "Draft it in Chinese" });
+  const results = s.calls.filter((c) => c.url.includes("anthropic")).at(-1)!.body.messages.at(-1).content;
+  assert.match(results[0].content, /too large to save/);
+  assert.doesNotMatch(results[0].content, /set up/);
+  const saved = (await s.call("list_actions", { threadId: t.id })).body.actions;
+  assert.equal(saved.length, 1, "the one that fits is saved");
+  assert.equal(saved[0].text, `Subject: ${DRAFT.subject}\n\n${fits.body}`);
+});
+
+test("ARN-285: the byte count matches how Postgres prints jsonb", () => {
+  // Postgres prints {"a": 1, "b": "x"}: ": " after each key and ", " between fields.
+  assert.ok(payloadBytes({ a: 1, b: "x" }) >= Buffer.byteLength('{"a": 1, "b": "x"}'));
+  assert.ok(payloadBytes({ body: "é" }) >= Buffer.byteLength('{"body": "é"}'));
+});
+
 test("ARN-285: the memory store refuses rows the ws_actions table would refuse", async () => {
   const s = setup([["propose_email_draft", DRAFT]]);
   const t = await newThread(s.call);
@@ -292,6 +312,7 @@ test("ARN-285: the memory store refuses rows the ws_actions table would refuse",
   const a = (await s.call("list_actions", { threadId: t.id })).body.actions[0];
   await assert.rejects(s.store.moveAction(a.id, "proposed", { result_url: "x".repeat(501) }), /result URL/);
   await assert.rejects(s.store.addAction({ ...s.store._action(a.id), kind: "email_send" }), /action kind/);
+  await assert.rejects(s.store.addAction({ ...s.store._action(a.id), payload: { ...DRAFT, body: "你".repeat(4_100) } }), /payload size/);
 });
 
 test("ARN-285: email drafts refuse extra recipients, header tricks, bad addresses and owner-only words", async () => {

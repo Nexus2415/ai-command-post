@@ -23,6 +23,18 @@ import { TEAM_ID, PROJECT_ID, safeLinearUrl } from "./console-state.js";
 import { harmCheck, textOf } from "./workspace-rules.js";
 
 export const ACTION_TTL_MS = 24 * 60 * 60 * 1000;
+// ws_actions.payload is limited to 12,000 bytes as Postgres prints jsonb (UTF-8, ", " and ": " between fields).
+// Character limits alone can't keep a proposal under it (one Chinese character is 3 bytes), so the size is checked
+// in bytes too, with the reason given to the model instead of a misleading "not set up" error.
+export const PAYLOAD_MAX_BYTES = 12_000;
+export function payloadBytes(payload) {
+  const keys = (function count(v) {
+    if (Array.isArray(v)) return v.reduce((n, x) => n + count(x), Math.max(v.length - 1, 0));
+    if (v && typeof v === "object") return Object.values(v).reduce((n, x) => n + 2 + count(x), 0);
+    return 0;
+  })(payload);
+  return Buffer.byteLength(JSON.stringify(payload), "utf8") + keys;
+}
 export const MAX_PENDING_PER_THREAD = 5;
 export const MAX_PROPOSALS_PER_REPLY = 3;
 export const ACTION_MARK = "[Approval gate]";
@@ -204,6 +216,9 @@ export function buildProposal(toolName, args, { threadId, model, now }) {
   const kind = BY_TOOL[toolName];
   if (!kind) throw new ActionError("Unknown action type.");
   const payload = ACTION_KINDS[kind].check(args && typeof args === "object" ? args : {}, model);
+  if (payloadBytes(payload) > PAYLOAD_MAX_BYTES) {
+    throw new ActionError(`It is too large to save (over ${PAYLOAD_MAX_BYTES.toLocaleString("en-US")} bytes; non-English characters take 2 to 4 bytes each). Shorten the text and propose it again.`);
+  }
   const why = contentProblem(payload);
   if (why) throw new ActionError(why);
   return {
